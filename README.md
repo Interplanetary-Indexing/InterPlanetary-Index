@@ -1,1 +1,25 @@
-# Interplanetary-Indexing
+# InterPlanetary Index (IPI)
+
+> A search engine for the decentralized web.
+
+## Status: Early Stage
+
+- Actively designing architecture
+- Pre-code
+- Everything below represents the project's direction
+
+## Background
+
+The InterPlanetary File System (IPFS) is a decentralized p2p network capable of storing files that are addressed by a unique content ID (CID). Any kind of file can be stored on IPFS, and it will remain as long as at least one full copy is held by a node.
+
+Search engines such as Google turn natural language queries into a high-dimensional vector that captures the meaning of the query. They then compare this vector to the ones in their massive database of vectors that represent all of the content available through the engine. The content vectors that are nearest to the query vectors represent the content whose meaning most closely relates to that of the query, and are returned to the user as search results.
+
+## Problem
+
+Many search engines hold all of the content they have indexed in centralized servers that they own, meaning they have complete control over what users see. As well, queries are often sent to the server before being vectorized (AKA embedded), allowing the owner to see exactly what users search for and profile them based on it, such as personalized advertising.
+
+Instead, the content can be hosted on IPFS so anyone can grab it directly using its CID. But how can a user know what CID to even grab for their query without being explicitly given it first?
+
+IPI is an attempt to build a semantic search engine for IPFS that allows the common user to discover all the content related to their query while protecting their privacy. The protocol is also designed so that no user has to trust it: every update to the index is performed and signed by an attested quorum, anchored on a blockchain, and independently verifiable by any client.
+
+A few attempts have been made to search IPFS in the past, none of which were semantic. Most have been abandoned when their centralized operator lost funding, interest, or legal footing. The only survivor is run by a single operator and indexes using keywords. IPI has no centralized operator to lose since the index is maintained by a quorum, and abuse is mitigated with denylist filters during both content submission and client rendering of search results.
