@@ -1,0 +1,25 @@
+# Rust build output — always regenerable
+/target
+
+# Local runtime data (IPI-specific)
+/data/              # downloaded test corpora, scratch dirs
+/models/             # downloaded .onnx weights
+*.onnx
+/index/              # shards/CARs/manifests built during dev runs
+
+# Editor / OS noise
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Coverage & profiling output
+/coverage/
+flamegraph.svg
+
+# Secrets — never in git, ever (even though none exist yet)
+.env
+.env.*
+keys/
+*.pem
