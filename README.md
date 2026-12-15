@@ -2,11 +2,13 @@
 
 > A search engine for the decentralized web.
 
-## Status: Early Stage
+## Status: working on Stage A - Local Proof
 
-- Actively designing architecture
-- Pre-code
-- Everything below represents the project's direction
+![CI](https://github.com/Interplanetary-Indexing/InterPlanetary-Index/actions/workflows/ci.yml/badge.svg)
+
+- Goal: deterministic text-track search over a test corpus
+- One machine
+- All core math proven
 
 ## Background
 
