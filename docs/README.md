@@ -25,3 +25,15 @@ Instead, the content can be hosted on IPFS so anyone can grab it directly using 
 IPI is an attempt to build a semantic search engine for IPFS that allows the common user to discover all the content related to their query while protecting their privacy. The protocol is also designed so that no user has to trust it: every update to the index is performed and signed by an attested quorum, anchored on a blockchain, and independently verifiable by any client.
 
 A few attempts have been made to search IPFS in the past, none of which were semantic. Most have been abandoned when their centralized operator lost funding, interest, or legal footing. The only survivor is run by a single operator and indexes using keywords. IPI has no centralized operator to lose since the index is maintained by a quorum, and abuse is mitigated with denylist filters during both content submission and client rendering of search results.
+
+## Build
+
+```bash
+./scripts/build-native.sh   # fetch assets + build the native CLI
+./scripts/build-wasm.sh     # build the wasm web app into web/
+```
+
+Native assets are located via `IPI_MODEL_PATH`, `IPI_TOKENIZER_PATH`, `ORT_DYLIB_PATH`,
+then next to the executable (`models/...`), then the build-time path (dev fallback).
+For the web app, serve the site root: `python3 -m http.server 8080 --directory web`.
+

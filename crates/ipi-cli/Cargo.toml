@@ -5,4 +5,6 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+anyhow = "1.0.105"
 ipi-core = { path = "../ipi-core" }
+walkdir = "3.1.1"

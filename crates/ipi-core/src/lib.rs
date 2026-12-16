@@ -1,13 +1,152 @@
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
 pub fn version_note() -> &'static str {
     "ipi-core scaffold"
+}
+fn task_prefix(data_type: &str) -> &'static str {
+    if data_type == "doc" {
+        "search_document"
+    } else {
+        "search_query"
+    }
+}
+
+fn tokenize(
+    tokenizer: &tokenizers::Tokenizer,
+    data_type: &str,
+    text: &str,
+) -> tokenizers::Result<(Vec<i64>, Vec<i64>, Vec<i64>)> {
+    let encoding = tokenizer.encode(format!("{}: {text}", task_prefix(data_type)), true)?;
+    let n = encoding.get_ids().len().min(MAX_TOKENS);
+    let ids = encoding.get_ids()[..n].iter().map(|&x| x as i64).collect();
+    let mask = encoding.get_attention_mask()[..n]
+        .iter()
+        .map(|&x| x as i64)
+        .collect();
+    let types = encoding.get_type_ids()[..n]
+        .iter()
+        .map(|&x| x as i64)
+        .collect();
+    Ok((ids, mask, types))
+}
+
+fn pool_and_quantize(data: &[f32], seq: usize, width: usize, mask: &[i64]) -> Vec<i32> {
+    let mut pooled = vec![0f32; width];
+    let mut count = 0f32;
+    for (t, &m) in mask.iter().enumerate().take(seq) {
+        if m != 0 {
+            let off = t * width;
+            for (p, v) in pooled.iter_mut().zip(&data[off..off + width]) {
+                *p += *v;
+            }
+            count += 1.0;
+        }
+    }
+    for v in &mut pooled {
+        *v /= count;
+    }
+
+    let norm = pooled.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if norm > 0.0 {
+        for x in &mut pooled {
+            *x /= norm;
+        }
+    }
+
+    pooled
+        .iter()
+        .map(|&x| ((x as f64) * 1_000_000.0).round() as i64 as i32)
+        .collect()
+}
+
+pub const DIM: usize = 768;
+
+/// Maximum tokens fed to the model. Nomic supports more, but attention is
+/// O(seq^2); long documents otherwise exhaust memory (notably in wasm).
+pub const MAX_TOKENS: usize = 512;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DocEntry {
+    pub doc_id: String,
+    pub title: String,
+    pub vector: Vec<i32>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Index {
+    pub version: u32,
+    pub model: String,
+    pub dim: usize,
+    pub entries: Vec<DocEntry>,
+}
+
+impl Default for Index {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Index {
+    pub fn new() -> Self {
+        Self {
+            version: 1,
+            model: "nomic-embed-text-v1.5-fp32".to_string(),
+            dim: DIM,
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn add(&mut self, title: impl Into<String>, bytes: &[u8], vector: Vec<i32>) {
+        self.entries.push(DocEntry {
+            doc_id: hex::encode(Sha256::digest(bytes)),
+            title: title.into(),
+            vector,
+        });
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn search(&self, query: &[i32], k: usize) -> Vec<(&DocEntry, i64)> {
+        let mut scored: Vec<_> = self
+            .entries
+            .iter()
+            .map(|entry| {
+                let score = entry
+                    .vector
+                    .iter()
+                    .zip(query)
+                    .map(|(&a, &b)| a as i64 * b as i64)
+                    .sum::<i64>();
+                (entry, score)
+            })
+            .collect();
+        scored.sort_by_key(|(_, score)| std::cmp::Reverse(*score));
+        scored.into_iter().take(k).collect()
+    }
+
+    pub fn to_bytes(&self) -> std::result::Result<Vec<u8>, bincode::Error> {
+        bincode::serialize(self)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> std::result::Result<Self, bincode::Error> {
+        bincode::deserialize(bytes)
+    }
 }
 
 #[cfg(not(target_family = "wasm"))]
 mod native {
 
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::OnceLock;
-    use std::vec;
+
+    use super::{pool_and_quantize, tokenize};
 
     use ort::value::Tensor;
     use ort::{
@@ -38,20 +177,68 @@ mod native {
         "/models/onnxruntime/libonnxruntime.so"
     );
 
+    #[cfg(target_os = "windows")]
+    const ORT_LIB: &str = "onnxruntime.dll";
+
+    #[cfg(not(target_os = "windows"))]
+    const ORT_LIB: &str = "libonnxruntime.so";
+
+    fn resolve(env_key: &str, rel: &str, default: &str) -> PathBuf {
+        if let Ok(path) = std::env::var(env_key) {
+            return PathBuf::from(path);
+        }
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf));
+        if let Some(dir) = exe_dir {
+            let flat = Path::new(rel)
+                .file_name()
+                .map(|name| dir.join(name))
+                .unwrap_or_else(|| dir.join(rel));
+            for candidate in [dir.join(rel), flat] {
+                if candidate.exists() {
+                    return candidate;
+                }
+            }
+        }
+        PathBuf::from(default)
+    }
+
+    pub fn model_path() -> PathBuf {
+        resolve(
+            "IPI_MODEL_PATH",
+            "models/nomic-embed-text-v1.5-fp32.onnx",
+            DEFAULT_MODEL_PATH,
+        )
+    }
+
+    pub fn tokenizer_path() -> PathBuf {
+        resolve(
+            "IPI_TOKENIZER_PATH",
+            "models/tokenizer.json",
+            DEFAULT_TOKENIZER_PATH,
+        )
+    }
+
+    pub fn ort_dylib_path() -> PathBuf {
+        resolve(
+            "ORT_DYLIB_PATH",
+            &format!("models/onnxruntime/{ORT_LIB}"),
+            DEFAULT_ORT_DYLIB_PATH,
+        )
+    }
+
     static ENV: OnceLock<Environment> = OnceLock::new();
 
     fn environment() -> Result<&'static Environment> {
         if let Some(env) = ENV.get() {
             return Ok(env);
         }
-        let path =
-            std::env::var("ORT_DYLIB_PATH").unwrap_or_else(|_| DEFAULT_ORT_DYLIB_PATH.to_string());
-        let env = ort::init_from(path)?.build()?;
+        let env = ort::init_from(ort_dylib_path())?.build()?;
         Ok(ENV.get_or_init(|| env))
     }
 
     pub struct EmbeddingModel {
-        #[allow(dead_code)]
         session: Session,
         tokenizer: tokenizers::Tokenizer,
     }
@@ -64,31 +251,21 @@ mod native {
                 .with_intra_threads(4)?
                 .commit_from_file(path)?;
             let tokenizer =
-                tokenizers::Tokenizer::from_file(DEFAULT_TOKENIZER_PATH).map_err(Error::from)?;
+                tokenizers::Tokenizer::from_file(tokenizer_path()).map_err(Error::from)?;
             Ok(Self { session, tokenizer })
         }
 
         pub fn load_default() -> Result<Self> {
-            Self::load(DEFAULT_MODEL_PATH)
+            Self::load(model_path())
         }
 
-        pub fn embed(&mut self, text: &str) -> Result<Vec<i32>> {
-            let prefixed = format!("search_query: {text}");
-            let encoding = self.tokenizer.encode(prefixed, true)?;
-
-            let ids: Vec<i64> = encoding.get_ids().iter().map(|&x| x as i64).collect();
-            let mask: Vec<i64> = encoding
-                .get_attention_mask()
-                .iter()
-                .map(|&x| x as i64)
-                .collect();
-            let types: Vec<i64> = encoding.get_type_ids().iter().map(|&x| x as i64).collect();
+        pub fn embed(&mut self, data_type: &str, text: &str) -> Result<Vec<i32>> {
+            let (ids, mask, types) = tokenize(&self.tokenizer, data_type, text)?;
 
             let shape = vec![1_i64, ids.len() as i64];
-
             let input_ids = Tensor::from_array((shape.clone(), ids))?;
             let attention_mask = Tensor::from_array((shape.clone(), mask.clone()))?;
-            let type_ids = Tensor::from_array((shape.clone(), types))?;
+            let type_ids = Tensor::from_array((shape, types))?;
 
             let outputs = self.session.run(ort::inputs![
                 "input_ids" => input_ids,
@@ -98,36 +275,9 @@ mod native {
 
             let (out_shape, data) = outputs["last_hidden_state"].try_extract_tensor::<f32>()?;
             let seq = out_shape[1] as usize;
-            let hidden = out_shape[2] as usize;
+            let width = out_shape[2] as usize;
 
-            let mut pooled = vec![0f32; hidden];
-            let mut count = 0f32;
-            for (t, &m) in mask.iter().enumerate().take(seq) {
-                if m != 0 {
-                    let off = t * hidden;
-                    for (p, v) in pooled.iter_mut().zip(&data[off..off + hidden]) {
-                        *p += *v;
-                    }
-                    count += 1.0;
-                }
-            }
-            for v in &mut pooled {
-                *v /= count;
-            }
-
-            let norm = pooled.iter().map(|x| x * x).sum::<f32>().sqrt();
-            if norm > 0.0 {
-                for x in &mut pooled {
-                    *x /= norm;
-                }
-            }
-
-            let return_vec: Vec<i32> = pooled
-                .iter()
-                .map(|&x| ((x as f64) * 1_000_000.0).round() as i64 as i32)
-                .collect();
-
-            Ok(return_vec)
+            Ok(pool_and_quantize(data, seq, width, &mask))
         }
     }
 
@@ -191,6 +341,8 @@ mod web {
     };
     use ort_web::{SyncDirection, ValueExt};
 
+    use super::{pool_and_quantize, tokenize};
+
     static ENV: OnceLock<Environment> = OnceLock::new();
 
     async fn environment() -> Result<Environment> {
@@ -198,7 +350,7 @@ mod web {
             return Ok(env.clone());
         }
         let _ = ort::set_api(ort_web::api(ort_web::FEATURE_NONE).await?);
-        let env = ort::init().build()?;
+        let env = ort::init().with_telemetry(false).build()?;
         Ok(ENV.get_or_init(|| env).clone())
     }
 
@@ -218,17 +370,8 @@ mod web {
             Ok(Self { session, tokenizer })
         }
 
-        pub async fn embed(&mut self, text: &str) -> Result<Vec<i32>> {
-            let prefixed = format!("search_query: {text}");
-            let encoding = self.tokenizer.encode(prefixed, true)?;
-
-            let ids: Vec<i64> = encoding.get_ids().iter().map(|&x| x as i64).collect();
-            let mask: Vec<i64> = encoding
-                .get_attention_mask()
-                .iter()
-                .map(|&x| x as i64)
-                .collect();
-            let types: Vec<i64> = encoding.get_type_ids().iter().map(|&x| x as i64).collect();
+        pub async fn embed(&mut self, data_type: &str, text: &str) -> Result<Vec<i32>> {
+            let (ids, mask, types) = tokenize(&self.tokenizer, data_type, text)?;
 
             let shape = vec![1_i64, ids.len() as i64];
             let input_ids = Tensor::from_array((shape.clone(), ids))?;
@@ -256,32 +399,8 @@ mod web {
 
             let seq = out_shape[1] as usize;
             let width = out_shape[2] as usize;
-            let mut pooled = vec![0f32; width];
-            let mut count = 0f32;
-            for (t, &m) in mask.iter().enumerate().take(seq) {
-                if m != 0 {
-                    let off = t * width;
-                    for (p, v) in pooled.iter_mut().zip(&data[off..off + width]) {
-                        *p += *v;
-                    }
-                    count += 1.0;
-                }
-            }
-            for v in &mut pooled {
-                *v /= count;
-            }
 
-            let norm = pooled.iter().map(|x| x * x).sum::<f32>().sqrt();
-            if norm > 0.0 {
-                for x in &mut pooled {
-                    *x /= norm;
-                }
-            }
-
-            Ok(pooled
-                .iter()
-                .map(|&x| ((x as f64) * 1_000_000.0).round() as i64 as i32)
-                .collect())
+            Ok(pool_and_quantize(data, seq, width, &mask))
         }
     }
 
@@ -338,21 +457,42 @@ mod tests {
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn loads_and_embeds() {
-        use std::path::Path;
-
-        if !Path::new(super::DEFAULT_MODEL_PATH).exists()
-            || !Path::new(super::DEFAULT_TOKENIZER_PATH).exists()
-            || !Path::new(super::DEFAULT_ORT_DYLIB_PATH).exists()
+        if !super::model_path().exists()
+            || !super::tokenizer_path().exists()
+            || !super::ort_dylib_path().exists()
         {
             eprintln!("model assets not present; skipping inference test");
             return;
         }
 
         let mut model = super::EmbeddingModel::load_default().expect("load model");
-        let first = model.embed("hello").expect("embed");
-        let second = model.embed("hello").expect("embed");
+        let first = model.embed("query", "hello").expect("embed");
+        let second = model.embed("query", "hello").expect("embed");
 
         assert_eq!(first.len(), 768);
         assert_eq!(first, second, "embedding should be deterministic");
+
+        // Long input must be truncated rather than exhausting memory.
+        let long = "word ".repeat(5_000);
+        let long_vector = model.embed("doc", &long).expect("embed long input");
+        assert_eq!(long_vector.len(), 768);
+    }
+
+    #[test]
+    fn index_search_and_roundtrip() {
+        let mut index = super::Index::new();
+        index.add("a.md", b"aaa", vec![1, 0, 0]);
+        index.add("b.md", b"bbb", vec![0, 1, 0]);
+
+        assert_eq!(index.len(), 2);
+        assert_eq!(index.entries[0].doc_id.len(), 64);
+
+        let hits = index.search(&[1, 0, 0], 1);
+        assert_eq!(hits[0].0.title, "a.md");
+
+        let bytes = index.to_bytes().expect("serialize");
+        let restored = super::Index::from_bytes(&bytes).expect("deserialize");
+        assert_eq!(restored.entries.len(), 2);
+        assert_eq!(restored.dim, super::DIM);
     }
 }

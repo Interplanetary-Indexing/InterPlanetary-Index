@@ -5,13 +5,12 @@ Site root for the wasm app. Served at `/` (no directory traversal).
 ## Build
 
 ```bash
-./web/build.sh
+./scripts/build-wasm.sh
 ```
 
-This runs `wasm-pack` into `web/pkg/` and links the model + tokenizer from
-`crates/ipi-core/models/` into `web/models/` (run the `fetch_*.sh` scripts first
-if they're missing). `web/pkg/` and `web/models/` are git-ignored build/runtime
-artifacts.
+This fetches the model + tokenizer (if missing), runs `wasm-pack` into `web/pkg/`,
+and links the assets into `web/models/`. `web/pkg/` and `web/models/` are
+git-ignored build/runtime artifacts. (`./web/build.sh` is a deprecated alias.)
 
 ## Run
 

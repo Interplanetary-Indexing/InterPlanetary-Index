@@ -12,19 +12,14 @@
 # (lfs.oid is the sha256), and update the URL + hash pair below.
 
 set -euo pipefail
-cd "$(dirname "$0")/.."
-
-# Pinned revisions (Hugging Face commit SHAs).
-NOMIC_REV=e9b6763023c676ca8431644204f50c2b100d9aab
+script_dir=$(cd "$(dirname "$0")" && pwd)
+source "$script_dir/fetch_common.sh"
+cd "$script_dir/.."
 
 # local filename -> "<url> <sha256>"
 declare -A MODELS=(
-    ["nomic-embed-text-v1.5-fp32.onnx"]="https://huggingface.co/nomic-ai/nomic-embed-text-v1.5/resolve/${NOMIC_REV}/onnx/model.onnx 147d5aa88c2101237358e17796cf3a227cead1ec304ec34b465bb08e9d952965"
+    ["$MODEL_FILE"]="https://huggingface.co/nomic-ai/nomic-embed-text-v1.5/resolve/${NOMIC_REV}/onnx/model.onnx 147d5aa88c2101237358e17796cf3a227cead1ec304ec34b465bb08e9d952965"
 )
-
-sha256_of() {
-    sha256sum "$1" | awk '{print $1}'
-}
 
 fetch() {
     local name=$1
@@ -40,12 +35,9 @@ fetch() {
     echo "GET  $name"
     # Download to a temp file so a failed/short transfer never clobbers a
     # previously-good file, then verify before publishing it.
-    curl -fL --retry 3 -o "$out.tmp" "$url"
-    local got
-    got=$(sha256_of "$out.tmp")
-    if [[ $got != "$sha" ]]; then
+    if ! download_verified "$url" "$sha" "$out.tmp"; then
         rm -f "$out.tmp"
-        echo "FAIL $name: SHA256 mismatch (expected $sha, got $got); file discarded." >&2
+        echo "FAIL $name: file discarded." >&2
         return 1
     fi
     mv -f "$out.tmp" "$out"

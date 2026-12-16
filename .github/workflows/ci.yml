@@ -47,7 +47,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: crates/ipi-core/models
-          key: models-${{ runner.os }}-${{ hashFiles('crates/ipi-core/src/fetch_model.sh', 'crates/ipi-core/src/fetch_tokenizer.sh', 'crates/ipi-core/src/fetch_onnxruntime.sh') }}
+          key: models-${{ runner.os }}-${{ hashFiles('crates/ipi-core/src/fetch_common.sh', 'crates/ipi-core/src/fetch_model.sh', 'crates/ipi-core/src/fetch_tokenizer.sh', 'crates/ipi-core/src/fetch_onnxruntime.sh') }}
       - name: Fetch model, tokenizer and ONNX Runtime
         shell: bash
         run: |

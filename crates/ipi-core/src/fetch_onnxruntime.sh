@@ -8,7 +8,9 @@
 # runs on older distros; `ort` loads it dynamically (feature `load-dynamic`).
 
 set -euo pipefail
-cd "$(dirname "$0")/.."
+script_dir=$(cd "$(dirname "$0")" && pwd)
+source "$script_dir/fetch_common.sh"
+cd "$script_dir/.."
 
 ORT_VERSION=1.31.0
 dest=models/onnxruntime
@@ -45,11 +47,8 @@ fi
 echo "GET  onnxruntime ${ORT_VERSION}"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-curl -fL --retry 3 -o "$tmp/$archive" "$url"
-
-got=$(sha256sum "$tmp/$archive" | awk '{print $1}')
-if [[ $got != "$sha256" ]]; then
-    echo "FAIL onnxruntime: SHA256 mismatch (expected $sha256, got $got); archive discarded." >&2
+if ! download_verified "$url" "$sha256" "$tmp/$archive"; then
+    echo "FAIL onnxruntime: archive discarded." >&2
     exit 1
 fi
 

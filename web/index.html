@@ -18,8 +18,15 @@
     <progress id="progress" value="0" max="1"></progress>
 
     <p>
-      <label>Text: <input id="text" value="hello" size="60" /></label>
-      <button id="run" disabled>Embed</button>
+      <label>Docs (.md/.txt): <input id="docs" type="file" multiple accept=".md,.txt" /></label>
+      <label>or folder: <input id="docsdir" type="file" webkitdirectory /></label>
+      <button id="build" disabled>Build index</button>
+      <span id="count"></span>
+    </p>
+    <p>
+      <label>Query: <input id="text" value="hello" size="60" /></label>
+      <label>k: <input id="k" type="number" value="5" min="1" style="width:4rem" /></label>
+      <button id="run" disabled>Search</button>
     </p>
     <pre id="out"></pre>
 
@@ -34,7 +41,7 @@
     </details>
 
     <script type="module">
-      import init, { EmbeddingModel } from "./pkg/ipi_wasm.js";
+      import init, { EmbeddingModel, Index } from "./pkg/ipi_wasm.js";
 
       await init();
 
@@ -48,6 +55,7 @@
       const out = $("out");
 
       let model = null;
+      let index = null;
 
       async function fetchCached(url, onProgress) {
         if ("caches" in window) {
@@ -88,9 +96,38 @@
         status.textContent = "Loading model into ONNX Runtime…";
         progress.removeAttribute("value");
         model = await EmbeddingModel.load(bytes, tokenizerBytes);
-        status.textContent = "Ready.";
+        index = new Index();
+        status.textContent = "Ready. Choose documents and build an index.";
         progress.value = 1;
-        $("run").disabled = false;
+        $("build").disabled = false;
+      }
+
+      async function buildFromManifest() {
+        try {
+          const manifest = await fetch("./docs.json")
+            .then((r) => (r.ok ? r.json() : null))
+            .catch(() => null);
+          if (!Array.isArray(manifest) || manifest.length === 0) return false;
+
+          index = new Index();
+          const decoder = new TextDecoder();
+          for (let i = 0; i < manifest.length; i++) {
+            const { title, url } = manifest[i];
+            status.textContent = `indexing ${i + 1}/${manifest.length}: ${title}`;
+            const resp = await fetch(url);
+            if (!resp.ok) continue;
+            const bytes = new Uint8Array(await resp.arrayBuffer());
+            const vector = await model.embed("doc", decoder.decode(bytes));
+            index.add(title, bytes, vector);
+          }
+          $("count").textContent = `${index.len()} docs`;
+          $("run").disabled = index.len() === 0;
+          status.textContent = `Ready. Indexed ${index.len()} bundled docs.`;
+          return true;
+        } catch (e) {
+          status.textContent = "Manifest indexing failed: " + e;
+          return false;
+        }
       }
 
       async function loadDefault() {
@@ -104,16 +141,50 @@
             status.textContent = `Downloading model… ${pct}%`;
           });
           await loadModel(modelBytes, tokenizerBytes);
+          await buildFromManifest();
         } catch (e) {
           status.textContent = "Failed to fetch: " + e;
         }
       }
 
+      $("build").addEventListener("click", async () => {
+        const files = [...$("docs").files, ...$("docsdir").files].filter((f) =>
+          /\.(md|txt)$/i.test(f.name),
+        );
+        if (!files.length) {
+          out.textContent = "Choose some documents first.";
+          return;
+        }
+        try {
+          $("build").disabled = true;
+          $("run").disabled = true;
+          index = new Index();
+          const decoder = new TextDecoder();
+          for (let i = 0; i < files.length; i++) {
+            const file = files[i];
+            out.textContent = `embedding ${i + 1}/${files.length}: ${file.name}`;
+            const bytes = new Uint8Array(await file.arrayBuffer());
+            const vector = await model.embed("doc", decoder.decode(bytes));
+            index.add(file.name, bytes, vector);
+          }
+          $("count").textContent = `${index.len()} docs`;
+          out.textContent = `indexed ${index.len()} documents`;
+          $("run").disabled = index.len() === 0;
+        } catch (e) {
+          out.textContent = "error: " + e;
+        } finally {
+          $("build").disabled = false;
+        }
+      });
+
       $("run").addEventListener("click", async () => {
         try {
-          out.textContent = "embedding…";
-          const vector = await model.embed($("text").value);
-          out.textContent = `dim=${vector.length}\n${vector.join(", ")}`;
+          const k = Number($("k").value) || 5;
+          const vector = await model.embed("query", $("text").value);
+          const hits = JSON.parse(index.search(vector, k));
+          out.textContent = hits
+            .map((h) => `${String(h.score).padStart(12)}  ${h.title}`)
+            .join("\n");
         } catch (e) {
           out.textContent = "error: " + e;
         }
