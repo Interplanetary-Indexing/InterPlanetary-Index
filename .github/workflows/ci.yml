@@ -41,6 +41,13 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v4
+        with:
+          path: crates/ipi-core/models
+          key: models-${{ runner.os }}-${{ hashFiles('crates/ipi-core/src/fetch_model.sh') }}
+      - name: Fetch model weights
+        shell: bash
+        run: bash ./crates/ipi-core/src/fetch_model.sh
       - run: cargo build --workspace
       - run: cargo test --workspace
 
