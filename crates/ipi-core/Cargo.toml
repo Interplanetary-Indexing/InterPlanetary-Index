@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[dependencies]
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
 ort = { version = "=2.0.0-rc.15", default-features = false, features = [
     "std",
     "ndarray",
@@ -13,3 +13,15 @@ ort = { version = "=2.0.0-rc.15", default-features = false, features = [
     "api-31",
 ] }
 tokenizers = "0.21"
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+ort = { version = "=2.0.0-rc.15", default-features = false, features = [
+    "std",
+    "ndarray",
+    "alternative-backend",
+    "api-24",
+] }
+ort-web = "=0.5.0"
+tokenizers = { version = "0.21", default-features = false, features = [
+    "unstable_wasm",
+] }

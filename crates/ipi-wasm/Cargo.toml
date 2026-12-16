@@ -1,0 +1,13 @@
+[package]
+name = "ipi-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+ipi-core = { path = "../ipi-core" }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"

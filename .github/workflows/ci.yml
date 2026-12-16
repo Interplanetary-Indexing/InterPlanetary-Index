@@ -27,8 +27,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --all-targets -- -D warnings
+      - name: Clippy (wasm)
+        run: cargo clippy -p ipi-core -p ipi-wasm --target wasm32-unknown-unknown -- -D warnings
 
   test:
     name: Test (${{ matrix.os }})
@@ -44,10 +47,13 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: crates/ipi-core/models
-          key: models-${{ runner.os }}-${{ hashFiles('crates/ipi-core/src/fetch_model.sh') }}
-      - name: Fetch model weights
+          key: models-${{ runner.os }}-${{ hashFiles('crates/ipi-core/src/fetch_model.sh', 'crates/ipi-core/src/fetch_tokenizer.sh', 'crates/ipi-core/src/fetch_onnxruntime.sh') }}
+      - name: Fetch model, tokenizer and ONNX Runtime
         shell: bash
-        run: bash ./crates/ipi-core/src/fetch_model.sh
+        run: |
+          bash ./crates/ipi-core/src/fetch_model.sh
+          bash ./crates/ipi-core/src/fetch_tokenizer.sh
+          bash ./crates/ipi-core/src/fetch_onnxruntime.sh
       - run: cargo build --workspace
       - run: cargo test --workspace
 
@@ -60,4 +66,10 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build -p ipi-core --target wasm32-unknown-unknown
+      - name: Build for wasm
+        run: cargo build -p ipi-core -p ipi-wasm --target wasm32-unknown-unknown
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack
+      - name: Build wasm app (wasm-pack)
+        run: wasm-pack build crates/ipi-wasm --target web --out-dir "${{ github.workspace }}/web/pkg"

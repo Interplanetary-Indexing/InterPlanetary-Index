@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>IPI</title>
+    <style>
+      body { font-family: system-ui, sans-serif; max-width: 60rem; margin: 2rem auto; }
+      progress { width: 100%; height: 1.4rem; }
+      #out { white-space: pre-wrap; word-break: break-all; background: #f5f5f5; padding: 0.75rem; }
+      details { margin: 1rem 0; }
+    </style>
+  </head>
+  <body>
+    <h1>IPI</h1>
+
+    <p id="status">Fetching model and tokenizer…</p>
+    <progress id="progress" value="0" max="1"></progress>
+
+    <p>
+      <label>Text: <input id="text" value="hello" size="60" /></label>
+      <button id="run" disabled>Embed</button>
+    </p>
+    <pre id="out"></pre>
+
+    <details>
+      <summary>Advanced: load from local files / clear cache</summary>
+      <p>
+        <label>Model (.onnx): <input id="model" type="file" /></label><br />
+        <label>Tokenizer (.json): <input id="tokenizer" type="file" /></label><br />
+        <button id="runFiles">Load from files &amp; embed</button>
+        <button id="clearCache">Clear cached model</button>
+      </p>
+    </details>
+
+    <script type="module">
+      import init, { EmbeddingModel } from "./pkg/ipi_wasm.js";
+
+      await init();
+
+      const MODEL_URL = "./models/nomic-embed-text-v1.5-fp32.onnx";
+      const TOKENIZER_URL = "./models/tokenizer.json";
+      const CACHE = "ipi-model-v1";
+
+      const $ = (id) => document.getElementById(id);
+      const status = $("status");
+      const progress = $("progress");
+      const out = $("out");
+
+      let model = null;
+
+      async function fetchCached(url, onProgress) {
+        if ("caches" in window) {
+          const cache = await caches.open(CACHE);
+          const hit = await cache.match(url);
+          if (hit) return new Uint8Array(await hit.arrayBuffer());
+        }
+        const resp = await fetch(url);
+        if (!resp.ok) throw new Error(`${url}: HTTP ${resp.status}`);
+        const total = Number(resp.headers.get("content-length")) || 0;
+        const reader = resp.body.getReader();
+        const chunks = [];
+        let received = 0;
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          chunks.push(value);
+          received += value.length;
+          onProgress(received, total);
+        }
+        const bytes = new Uint8Array(received);
+        let offset = 0;
+        for (const chunk of chunks) {
+          bytes.set(chunk, offset);
+          offset += chunk.length;
+        }
+        if ("caches" in window) {
+          const cache = await caches.open(CACHE);
+          await cache.put(
+            url,
+            new Response(bytes, { headers: { "content-type": "application/octet-stream" } }),
+          );
+        }
+        return bytes;
+      }
+
+      async function loadModel(bytes, tokenizerBytes) {
+        status.textContent = "Loading model into ONNX Runtime…";
+        progress.removeAttribute("value");
+        model = await EmbeddingModel.load(bytes, tokenizerBytes);
+        status.textContent = "Ready.";
+        progress.value = 1;
+        $("run").disabled = false;
+      }
+
+      async function loadDefault() {
+        try {
+          $("run").disabled = true;
+          const tokenizerBytes = await fetchCached(TOKENIZER_URL, () => {});
+          const modelBytes = await fetchCached(MODEL_URL, (received, total) => {
+            progress.max = total || 1;
+            progress.value = received;
+            const pct = total ? ((received / total) * 100).toFixed(1) : "?";
+            status.textContent = `Downloading model… ${pct}%`;
+          });
+          await loadModel(modelBytes, tokenizerBytes);
+        } catch (e) {
+          status.textContent = "Failed to fetch: " + e;
+        }
+      }
+
+      $("run").addEventListener("click", async () => {
+        try {
+          out.textContent = "embedding…";
+          const vector = await model.embed($("text").value);
+          out.textContent = `dim=${vector.length}\n${vector.join(", ")}`;
+        } catch (e) {
+          out.textContent = "error: " + e;
+        }
+      });
+
+      $("runFiles").addEventListener("click", async () => {
+        try {
+          const modelFile = $("model").files[0];
+          const tokFile = $("tokenizer").files[0];
+          if (!modelFile || !tokFile) {
+            out.textContent = "Choose both files first.";
+            return;
+          }
+          out.textContent = "loading…";
+          await loadModel(
+            new Uint8Array(await modelFile.arrayBuffer()),
+            new Uint8Array(await tokFile.arrayBuffer()),
+          );
+        } catch (e) {
+          out.textContent = "error: " + e;
+        }
+      });
+
+      $("clearCache").addEventListener("click", async () => {
+        if ("caches" in window) await caches.delete(CACHE);
+        status.textContent = "Cache cleared. Reload to re-download.";
+      });
+
+      loadDefault();
+    </script>
+  </body>
+</html>

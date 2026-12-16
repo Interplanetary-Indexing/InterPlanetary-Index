@@ -23,3 +23,7 @@ flamegraph.svg
 .env.*
 keys/
 *.pem
+
+# wasm web build output (see web/build.sh)
+/web/pkg
+/web/models
