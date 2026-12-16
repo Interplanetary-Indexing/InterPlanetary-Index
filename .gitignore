@@ -2,10 +2,10 @@
 /target
 
 # Local runtime data (IPI-specific)
-/data/              # downloaded test corpora, scratch dirs
-/models/             # downloaded .onnx weights
+/data/
+/crates/ipi-core/models/
 *.onnx
-/index/              # shards/CARs/manifests built during dev runs
+/index/
 
 # Editor / OS noise
 .idea/
