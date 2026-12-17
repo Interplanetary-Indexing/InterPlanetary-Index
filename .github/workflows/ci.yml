@@ -73,3 +73,57 @@ jobs:
           tool: wasm-pack
       - name: Build wasm app (wasm-pack)
         run: wasm-pack build crates/ipi-wasm --target web --out-dir "${{ github.workspace }}/web/pkg"
+
+  integration:
+    name: Scripts + web smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v4
+        with:
+          path: crates/ipi-core/models
+          key: models-${{ runner.os }}-${{ hashFiles('crates/ipi-core/src/fetch_common.sh', 'crates/ipi-core/src/fetch_model.sh', 'crates/ipi-core/src/fetch_tokenizer.sh', 'crates/ipi-core/src/fetch_onnxruntime.sh') }}
+      - name: Shell syntax
+        shell: bash
+        run: |
+          for f in crates/ipi-core/src/fetch_*.sh scripts/*.sh web/build.sh; do
+            echo "bash -n $f"
+            bash -n "$f"
+          done
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack
+      - name: Build native (fetch + cargo build)
+        run: ./scripts/build-native.sh
+      - name: Build wasm site (fetch + wasm-pack + manifest)
+        run: ./scripts/build-wasm.sh
+      - name: Verify web artifacts
+        shell: bash
+        run: |
+          test -f web/index.html
+          test -f web/pkg/ipi_wasm.js
+          test -f web/pkg/ipi_wasm_bg.wasm
+          test -f web/docs.json
+          test -f web/models/tokenizer.json
+      - name: CLI smoke (build + search)
+        shell: bash
+        run: |
+          ./target/debug/ipi-cli build --out /tmp/index.ipi
+          ./target/debug/ipi-cli search "what is IPI" --index /tmp/index.ipi --k 3
+      - name: Serve web root and check routes
+        shell: bash
+        run: |
+          python3 -m http.server 8080 --directory web &
+          server=$!
+          sleep 1
+          for path in / /pkg/ipi_wasm.js /pkg/ipi_wasm_bg.wasm /docs.json /docs/README.md; do
+            code=$(curl -s -o /dev/null -w "%{http_code}" "http://localhost:8080$path")
+            echo "$path -> $code"
+            test "$code" = "200" || exit 1
+          done
+          kill "$server" 2>/dev/null || true
+

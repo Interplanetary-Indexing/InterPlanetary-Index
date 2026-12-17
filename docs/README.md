@@ -37,3 +37,17 @@ Native assets are located via `IPI_MODEL_PATH`, `IPI_TOKENIZER_PATH`, `ORT_DYLIB
 then next to the executable (`models/...`), then the build-time path (dev fallback).
 For the web app, serve the site root: `python3 -m http.server 8080 --directory web`.
 
+### CLI
+
+```bash
+./target/debug/ipi-cli build                 # index docs/ -> index.ipi
+./target/debug/ipi-cli search "what is IPI"  # query a saved index
+./target/debug/ipi-cli "what is IPI"         # shorthand (builds index if missing)
+```
+
+### Determinism
+
+Embeddings and rankings are deterministic **per platform**. Native and wasm use
+different ONNX Runtime versions, so results can differ slightly between them;
+that is expected and acceptable.
+

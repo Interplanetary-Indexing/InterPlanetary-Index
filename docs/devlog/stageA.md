@@ -2,6 +2,29 @@
 
 ## Goal: local text-only search
 
+### TODO (Stage A)
+
+- [x] Pin + hash-verify model, tokenizer, ONNX Runtime (fetch scripts)
+- [x] Shared embedding + index in `ipi-core` (native + wasm)
+- [x] Local index build + query over `docs/` (CLI and web)
+- [x] Chunk long documents (`chunk_text`, ≤512 tokens per chunk)
+- [x] Store chunk snippets (≤400 bytes) + byte offsets; document-level results
+- [x] Persist the index (bincode; CLI `build`/`search` with `index.ipi`)\
+- [x] Define determinism scope: **per platform** — native and wasm may differ
+  slightly (different ORT versions); acceptable (see 2026-12-16)
+- [x] Golden retrieval test (per platform): unique planted phrase ranks exactly its chunk first
+- [ ] Run the inference test on Windows CI (and macOS if supported)
+- [ ] WASM runtime test (headless browser) + browser-side index persistence
+- [ ] Document limitations: i32 quantization, fp32 model, 512-token cap,
+  per-platform (not cross-platform) determinism
+- [ ] Evaluate retrieval quality on a small labeled corpus (recall@k)
+
 ### 2026-12-15
 
 Finished whitepaper + companion. Set up project workspace and CI/CD workflow on GitHub.
+
+### 2026-12-16
+
+I wanted to mention that this project was born out of my frustration with what web3 had become. Its original driving principles were decentralization and user-owned data, but bad actors overran the legitimate privacy products. Now, web3 has become synonomous with NFTs and rugpull scams to the layperson. IPI is my attempt to execute the core web3 principles in architecture, with none of the corruption.
+
+I realized that the search results will only be deterministic per platform since the native and wasm builds use different ORT versions and I don't want to downgrade the native version. Results varying slightly between native and web is acceptable.

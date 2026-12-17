@@ -66,10 +66,78 @@ pub const DIM: usize = 768;
 /// O(seq^2); long documents otherwise exhaust memory (notably in wasm).
 pub const MAX_TOKENS: usize = 512;
 
+/// Target characters per chunk when indexing long documents.
+pub const CHUNK_CHARS: usize = 1_800;
+/// Overlap between consecutive chunks (characters).
+pub const CHUNK_OVERLAP: usize = 200;
+
+/// Split `text` into overlapping character windows. Long documents are indexed
+/// as multiple chunks so each stays within [`MAX_TOKENS`].
+pub const SNIPPET_BYTES: usize = 400;
+
+/// Truncate to at most [`SNIPPET_BYTES`] bytes on a char boundary.
+pub fn snippet_for(text: &str) -> String {
+    let mut out = String::new();
+    for ch in text.chars() {
+        if out.len() + ch.len_utf8() > SNIPPET_BYTES {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Byte ranges (`start..end`) of overlapping chunks, always on char boundaries.
+pub fn chunk_spans(text: &str, max_chars: usize, overlap: usize) -> Vec<(usize, usize)> {
+    if max_chars == 0 {
+        return Vec::new();
+    }
+    let boundaries: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    if boundaries.len() <= max_chars {
+        return vec![(0, text.len())];
+    }
+
+    let step = max_chars.saturating_sub(overlap).max(1);
+    let mut spans = Vec::new();
+    let mut start = 0;
+    while start < boundaries.len() {
+        let end = (start + max_chars).min(boundaries.len());
+        let start_byte = boundaries[start];
+        let end_byte = if end == boundaries.len() {
+            text.len()
+        } else {
+            boundaries[end]
+        };
+        spans.push((start_byte, end_byte));
+        if end == boundaries.len() {
+            break;
+        }
+        start += step;
+    }
+    spans
+}
+
+pub fn chunk_text(text: &str, max_chars: usize, overlap: usize) -> Vec<String> {
+    chunk_spans(text, max_chars, overlap)
+        .into_iter()
+        .map(|(start, end)| text[start..end].to_string())
+        .collect()
+}
+
+fn dot(a: &[i32], b: &[i32]) -> i64 {
+    a.iter().zip(b).map(|(&x, &y)| x as i64 * y as i64).sum()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DocEntry {
     pub doc_id: String,
     pub title: String,
+    pub path: String,
+    pub chunk_index: u32,
+    pub chunk_total: u32,
+    pub start: usize,
+    pub end: usize,
+    pub snippet: String,
     pub vector: Vec<i32>,
 }
 
@@ -90,7 +158,7 @@ impl Default for Index {
 impl Index {
     pub fn new() -> Self {
         Self {
-            version: 1,
+            version: 2,
             model: "nomic-embed-text-v1.5-fp32".to_string(),
             dim: DIM,
             entries: Vec::new(),
@@ -98,9 +166,42 @@ impl Index {
     }
 
     pub fn add(&mut self, title: impl Into<String>, bytes: &[u8], vector: Vec<i32>) {
+        let text = String::from_utf8_lossy(bytes);
         self.entries.push(DocEntry {
             doc_id: hex::encode(Sha256::digest(bytes)),
             title: title.into(),
+            path: String::new(),
+            chunk_index: 0,
+            chunk_total: 1,
+            start: 0,
+            end: bytes.len(),
+            snippet: snippet_for(&text),
+            vector,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_chunk(
+        &mut self,
+        title: &str,
+        path: &str,
+        doc_bytes: &[u8],
+        chunk_index: u32,
+        chunk_total: u32,
+        start: usize,
+        end: usize,
+        snippet: &str,
+        vector: Vec<i32>,
+    ) {
+        self.entries.push(DocEntry {
+            doc_id: hex::encode(Sha256::digest(doc_bytes)),
+            title: title.to_string(),
+            path: path.to_string(),
+            chunk_index,
+            chunk_total,
+            start,
+            end,
+            snippet: snippet_for(snippet),
             vector,
         });
     }
@@ -117,18 +218,31 @@ impl Index {
         let mut scored: Vec<_> = self
             .entries
             .iter()
-            .map(|entry| {
-                let score = entry
-                    .vector
-                    .iter()
-                    .zip(query)
-                    .map(|(&a, &b)| a as i64 * b as i64)
-                    .sum::<i64>();
-                (entry, score)
-            })
+            .map(|entry| (entry, dot(&entry.vector, query)))
             .collect();
         scored.sort_by_key(|(_, score)| std::cmp::Reverse(*score));
         scored.into_iter().take(k).collect()
+    }
+
+    /// One hit per document (best-scoring chunk), ordered by score.
+    pub fn search_documents(&self, query: &[i32], k: usize) -> Vec<(&DocEntry, i64)> {
+        let mut best: std::collections::HashMap<&str, (&DocEntry, i64)> =
+            std::collections::HashMap::new();
+        for entry in &self.entries {
+            let score = dot(&entry.vector, query);
+            best.entry(entry.doc_id.as_str())
+                .and_modify(|current| {
+                    if score > current.1 {
+                        *current = (entry, score);
+                    }
+                })
+                .or_insert((entry, score));
+        }
+
+        let mut hits: Vec<_> = best.into_values().collect();
+        hits.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.doc_id.cmp(&b.0.doc_id)));
+        hits.truncate(k);
+        hits
     }
 
     pub fn to_bytes(&self) -> std::result::Result<Vec<u8>, bincode::Error> {
@@ -479,6 +593,24 @@ mod tests {
     }
 
     #[test]
+    fn chunks_text() {
+        let text = "a".repeat(super::CHUNK_CHARS * 2 + 50);
+        let chunks = super::chunk_text(&text, super::CHUNK_CHARS, super::CHUNK_OVERLAP);
+        assert!(chunks.len() > 1);
+        assert!(
+            chunks
+                .iter()
+                .all(|c| c.chars().count() <= super::CHUNK_CHARS)
+        );
+        assert!(chunks[0].starts_with('a'));
+
+        assert_eq!(
+            super::chunk_text("short", super::CHUNK_CHARS, 50),
+            vec!["short"]
+        );
+    }
+
+    #[test]
     fn index_search_and_roundtrip() {
         let mut index = super::Index::new();
         index.add("a.md", b"aaa", vec![1, 0, 0]);
@@ -486,13 +618,87 @@ mod tests {
 
         assert_eq!(index.len(), 2);
         assert_eq!(index.entries[0].doc_id.len(), 64);
+        assert!(!index.entries[0].snippet.is_empty());
 
         let hits = index.search(&[1, 0, 0], 1);
         assert_eq!(hits[0].0.title, "a.md");
+
+        let docs = index.search_documents(&[1, 0, 0], 2);
+        assert_eq!(docs[0].0.title, "a.md");
 
         let bytes = index.to_bytes().expect("serialize");
         let restored = super::Index::from_bytes(&bytes).expect("deserialize");
         assert_eq!(restored.entries.len(), 2);
         assert_eq!(restored.dim, super::DIM);
+        assert_eq!(restored.version, 2);
+    }
+
+    #[test]
+    fn snippets_are_bounded() {
+        let text = "é".repeat(1_000);
+        let snippet = super::snippet_for(&text);
+        assert!(snippet.len() <= super::SNIPPET_BYTES);
+        assert!(snippet.is_char_boundary(snippet.len()));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn golden_retrieval_unique_chunk() {
+        if !super::model_path().exists()
+            || !super::tokenizer_path().exists()
+            || !super::ort_dylib_path().exists()
+        {
+            eprintln!("model assets not present; skipping golden retrieval test");
+            return;
+        }
+
+        // A phrase that appears in exactly one chunk and is unrelated to other docs.
+        const PHRASE: &str = "zqx 4711 calibration quasar";
+        let filler = "sorting graph trees ".repeat(120);
+        let docs: Vec<(&str, String)> = vec![
+            ("gardening.md", "soil water sunlight ".repeat(120)),
+            ("algorithms.md", format!("{filler}{PHRASE}{filler}")),
+            ("cooking.md", "flour yeast oven ".repeat(120)),
+        ];
+
+        let mut model = super::EmbeddingModel::load_default().expect("load model");
+        let mut index = super::Index::new();
+        let mut planted = Vec::new();
+
+        for (title, text) in &docs {
+            let bytes = text.as_bytes();
+            let spans = super::chunk_spans(text, super::CHUNK_CHARS, super::CHUNK_OVERLAP);
+            let total = spans.len() as u32;
+            for (i, (start, end)) in spans.iter().enumerate() {
+                let chunk = &text[*start..*end];
+                let vector = model.embed("doc", chunk).expect("embed doc");
+                index.add_chunk(
+                    title, title, bytes, i as u32, total, *start, *end, chunk, vector,
+                );
+                if chunk.contains(PHRASE) {
+                    planted.push((*title, i as u32));
+                }
+            }
+        }
+
+        assert_eq!(planted.len(), 1, "phrase should live in exactly one chunk");
+        let (title, chunk_index) = planted[0];
+
+        let query = model.embed("query", PHRASE).expect("embed query");
+        let hits = index.search_documents(&query, 2);
+        assert!(hits.len() >= 2);
+        assert_eq!(hits[0].0.title, title, "top hit should be the planted doc");
+        assert_eq!(
+            hits[0].0.chunk_index, chunk_index,
+            "top hit should be the planted chunk"
+        );
+
+        let (top, second) = (hits[0].1, hits[1].1);
+        assert!(top > second, "unique query should rank its chunk first");
+        let margin = (top - second) as f64;
+        assert!(
+            margin > (top.abs() as f64) * 0.01,
+            "expected a clear (>1%) margin, got {top} vs {second}"
+        );
     }
 }

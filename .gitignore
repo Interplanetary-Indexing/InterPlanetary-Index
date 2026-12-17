@@ -29,3 +29,6 @@ keys/
 /web/models
 /web/docs
 /web/docs.json
+
+# CLI-built index
+/index.ipi
