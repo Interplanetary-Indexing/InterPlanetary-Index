@@ -18,7 +18,7 @@
     <progress id="progress" value="0" max="1"></progress>
 
     <p>
-      <label>Docs (.md/.txt): <input id="docs" type="file" multiple accept=".md,.txt" /></label>
+      <label>Docs (any text file): <input id="docs" type="file" multiple /></label>
       <label>or folder: <input id="docsdir" type="file" webkitdirectory /></label>
       <button id="build" disabled>Build index</button>
       <span id="count"></span>
@@ -51,6 +51,19 @@
 
       const $ = (id) => document.getElementById(id);
       const yieldToUi = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+      // Mirror ipi-core's text heuristic: nomic-embed-text embeds text, so skip
+      // binaries (images, archives, models) by content rather than extension.
+      async function isTextFile(file) {
+        const sample = new Uint8Array(await file.slice(0, 8192).arrayBuffer());
+        if (!sample.length) return false;
+        let suspicious = 0;
+        for (const b of sample) {
+          if (b === 0) return false;
+          if (b < 9 || (b >= 14 && b < 32) || b === 127) suspicious++;
+        }
+        return suspicious * 100 <= sample.length;
+      }
       const status = $("status");
       const progress = $("progress");
       const out = $("out");
@@ -164,9 +177,11 @@
       }
 
       $("build").addEventListener("click", async () => {
-        const files = [...$("docs").files, ...$("docsdir").files].filter((f) =>
-          /\.(md|txt)$/i.test(f.name),
-        );
+        const chosen = [...$("docs").files, ...$("docsdir").files];
+        const files = [];
+        for (const f of chosen) {
+          if (await isTextFile(f)) files.push(f);
+        }
         try {
           $("build").disabled = true;
           $("run").disabled = true;

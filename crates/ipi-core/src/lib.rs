@@ -439,6 +439,322 @@ mod native {
     }
 
     pub type Result<T> = std::result::Result<T, Error>;
+
+    #[derive(Debug)]
+    pub enum EvalError {
+        Io(std::io::Error),
+        Embed(Error),
+        Label(String),
+    }
+
+    impl std::fmt::Display for EvalError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                EvalError::Io(e) => std::fmt::Display::fmt(e, f),
+                EvalError::Embed(e) => std::fmt::Display::fmt(e, f),
+                EvalError::Label(msg) => f.write_str(msg),
+            }
+        }
+    }
+
+    impl std::error::Error for EvalError {}
+
+    impl From<std::io::Error> for EvalError {
+        fn from(e: std::io::Error) -> Self {
+            EvalError::Io(e)
+        }
+    }
+
+    impl From<Error> for EvalError {
+        fn from(e: Error) -> Self {
+            EvalError::Embed(e)
+        }
+    }
+
+    pub type EvalResult<T> = std::result::Result<T, EvalError>;
+
+    /// Heuristic for "is this a text file the model can embed?".
+    ///
+    /// Nomic's text model embeds UTF-8 text; binaries (images, archives,
+    /// objects, models) are rejected by content, not by extension, so any text
+    /// format (`.rs`, `.json`, `.toml`, `.csv`, `LICENSE`, …) is accepted.
+    pub fn is_text_bytes(bytes: &[u8]) -> bool {
+        if bytes.is_empty() {
+            return false;
+        }
+        let mut suspicious = 0usize;
+        for &b in bytes {
+            if b == 0 {
+                return false;
+            }
+            // Control bytes other than tab (9), LF (10), VT (11), FF (12), CR (13).
+            if b < 0x09 || (0x0e..0x20).contains(&b) || b == 0x7f {
+                suspicious += 1;
+            }
+        }
+        // Tolerate a tiny amount of noise; reject when it looks binary.
+        suspicious * 100 <= bytes.len()
+    }
+
+    fn collect_files(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+        fn visit(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+            for entry in std::fs::read_dir(dir)? {
+                let entry = entry?;
+                if entry.file_name().to_string_lossy().starts_with('.') {
+                    continue;
+                }
+                let path = entry.path();
+                let file_type = entry.file_type()?;
+                if file_type.is_dir() {
+                    visit(&path, out)?;
+                } else if file_type.is_file() {
+                    out.push(path);
+                }
+            }
+            Ok(())
+        }
+        let mut paths = Vec::new();
+        visit(dir, &mut paths)?;
+        paths.sort();
+        Ok(paths)
+    }
+
+    /// Read a file only if it looks like text; `None` means "skip (binary/empty)".
+    fn read_text_file(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+        use std::io::Read;
+        let mut file = std::fs::File::open(path)?;
+        let mut sample = vec![0u8; 8192];
+        let n = file.read(&mut sample)?;
+        if n == 0 || !is_text_bytes(&sample[..n]) {
+            return Ok(None);
+        }
+        sample.truncate(n);
+        file.read_to_end(&mut sample)?;
+        Ok(Some(sample))
+    }
+
+    /// Build an index from every text-compatible file under `dir` (recursively).
+    pub fn build_index(dir: &Path, model: &mut EmbeddingModel) -> EvalResult<super::Index> {
+        let mut index = super::Index::new();
+        for path in collect_files(dir)? {
+            let Some(bytes) = read_text_file(&path)? else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&bytes);
+            let title = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let spans = super::chunk_spans(&text, super::CHUNK_CHARS, super::CHUNK_OVERLAP);
+            let total = spans.len() as u32;
+            let path_label = path.to_string_lossy();
+            for (i, (start, end)) in spans.iter().enumerate() {
+                let chunk = &text[*start..*end];
+                let vector = model.embed("doc", chunk)?;
+                index.add_chunk(
+                    &title,
+                    &path_label,
+                    &bytes,
+                    i as u32,
+                    total,
+                    *start,
+                    *end,
+                    chunk,
+                    vector,
+                );
+            }
+        }
+        Ok(index)
+    }
+
+    /// Retrieval-quality evaluation over the project's real `docs/` corpus.
+    ///
+    /// These documents share a great deal of wording, so each query below
+    /// targets a fact that appears in exactly one indexed document.
+    pub mod eval {
+        use std::path::{Path, PathBuf};
+
+        use super::{EmbeddingModel, EvalResult, build_index};
+
+        /// Labeled queries: `(query, expected document title, needle)`.
+        ///
+        /// `needle` is an exact substring that appears only in `expected` and
+        /// locates the chunk holding the answer; recall is scored against the
+        /// chunk-level ranking.
+        pub const QUERIES: &[(&str, &str, &str)] = &[
+            // README.md — build/setup details found nowhere else.
+            (
+                "Where are native model and runtime assets located using IPI_MODEL_PATH, IPI_TOKENIZER_PATH, and ORT_DYLIB_PATH?",
+                "README.md",
+                "ORT_DYLIB_PATH",
+            ),
+            (
+                "Which script fetches assets and builds the native CLI, build-native.sh?",
+                "README.md",
+                "build-native.sh",
+            ),
+            // devlog/stageA.md — dated entries and author commentary.
+            (
+                "What happened on 2026-12-17 when the browser engine ran out of memory?",
+                "stageA.md",
+                "browser engine kept running out of memory",
+            ),
+            (
+                "Why was the project born out of frustration with NFTs and rugpull scams?",
+                "stageA.md",
+                "rugpull scams",
+            ),
+            // IPI-Whitepaper-Version-1.0.md — technical specifics.
+            (
+                "Which anchor contract named IpiAnchor stores manifestCid and MRENCLAVE per epoch?",
+                "IPI-Whitepaper-Version-1.0.md",
+                "manifestCid",
+            ),
+            (
+                "What is the default k, in standard deviations, for the centroid gate?",
+                "IPI-Whitepaper-Version-1.0.md",
+                "standard deviations of its nearest cell's running mean",
+            ),
+            (
+                "When a shard reaches its size cap, how does a k-means split with k=2 divide it?",
+                "IPI-Whitepaper-Version-1.0.md",
+                "split into two by k-means (k=2)",
+            ),
+            // IPI-Whitepaper-Companion.md — glossary, vendor map, recruiter notes.
+            (
+                "What is the glossary definition of CL2 normalization as unit length?",
+                "IPI-Whitepaper-Companion.md",
+                "Rescaling vectors to unit length",
+            ),
+            (
+                "According to the vendor and platform map, which dependencies are swappable?",
+                "IPI-Whitepaper-Companion.md",
+                "Vendor and platform map",
+            ),
+            (
+                "What does building this demonstrate for recruiters and hiring managers?",
+                "IPI-Whitepaper-Companion.md",
+                "What building this demonstrates",
+            ),
+        ];
+
+        /// Per-query result: the expected document/chunk and the 0-based rank of
+        /// the correct chunk in the full chunk-level ranking (`None` = not found).
+        #[derive(Debug, Clone, Copy)]
+        pub struct RecallRow {
+            pub query: &'static str,
+            pub expected: &'static str,
+            pub needle: &'static str,
+            pub rank: Option<usize>,
+        }
+
+        #[derive(Debug, Clone)]
+        pub struct RecallReport {
+            pub doc_count: usize,
+            pub chunk_count: usize,
+            pub rows: Vec<RecallRow>,
+        }
+
+        impl RecallReport {
+            /// Fraction of queries whose correct chunk ranks within the top `k`.
+            pub fn recall_at(&self, k: usize) -> f64 {
+                if self.rows.is_empty() {
+                    return 0.0;
+                }
+                let hits = self
+                    .rows
+                    .iter()
+                    .filter(|row| matches!(row.rank, Some(r) if r < k))
+                    .count();
+                hits as f64 / self.rows.len() as f64
+            }
+        }
+
+        /// Workspace `docs/` directory, or `IPI_DOCS_DIR` when set.
+        pub fn default_docs_dir() -> PathBuf {
+            if let Ok(dir) = std::env::var("IPI_DOCS_DIR") {
+                return PathBuf::from(dir);
+            }
+            let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+            let candidate = manifest.join("..").join("..").join("docs");
+            if candidate.is_dir() {
+                candidate
+            } else {
+                manifest.join("docs")
+            }
+        }
+
+        /// Build a chunk index over `docs_dir` and rank every labeled query.
+        pub fn evaluate(model: &mut EmbeddingModel, docs_dir: &Path) -> EvalResult<RecallReport> {
+            use std::collections::{HashMap, HashSet};
+
+            let index = build_index(docs_dir, model)?;
+            let doc_count = index
+                .entries
+                .iter()
+                .map(|entry| entry.doc_id.as_str())
+                .collect::<HashSet<_>>()
+                .len();
+            let chunk_count = index.len();
+
+            // Every chunk of a document shares the same `path`.
+            let mut path_by_title: HashMap<&str, &str> = HashMap::new();
+            for entry in &index.entries {
+                path_by_title
+                    .entry(entry.title.as_str())
+                    .or_insert(entry.path.as_str());
+            }
+
+            let mut rows = Vec::with_capacity(QUERIES.len());
+            for &(query, expected, needle) in QUERIES {
+                let targets = target_chunks(&path_by_title, expected, needle)?;
+                let vector = model.embed("query", query)?;
+                // `search` ranks individual chunks (not deduped per document).
+                let hits = index.search(&vector, chunk_count);
+                let rank = hits.iter().position(|(entry, _)| {
+                    entry.title == expected && targets.contains(&entry.chunk_index)
+                });
+                rows.push(RecallRow {
+                    query,
+                    expected,
+                    needle,
+                    rank,
+                });
+            }
+
+            Ok(RecallReport {
+                doc_count,
+                chunk_count,
+                rows,
+            })
+        }
+
+        /// Chunk indices (within `expected`) whose text contains `needle`.
+        fn target_chunks(
+            path_by_title: &std::collections::HashMap<&str, &str>,
+            expected: &str,
+            needle: &str,
+        ) -> EvalResult<Vec<u32>> {
+            let path = path_by_title.get(expected).copied().ok_or_else(|| {
+                crate::EvalError::Label(format!("labeled document not indexed: {expected}"))
+            })?;
+            let bytes = std::fs::read(path)?;
+            let text = String::from_utf8_lossy(&bytes);
+            let spans = crate::chunk_spans(&text, crate::CHUNK_CHARS, crate::CHUNK_OVERLAP);
+            let chunks: Vec<u32> = spans
+                .iter()
+                .enumerate()
+                .filter(|(_, (start, end))| text[*start..*end].contains(needle))
+                .map(|(i, _)| i as u32)
+                .collect();
+            if chunks.is_empty() {
+                return Err(crate::EvalError::Label(format!(
+                    "needle {needle:?} not found in {expected}"
+                )));
+            }
+            Ok(chunks)
+        }
+    }
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -643,6 +959,23 @@ mod tests {
 
     #[cfg(not(target_family = "wasm"))]
     #[test]
+    fn text_detection_accepts_any_text_and_rejects_binary() {
+        // Any text format is embeddable, regardless of extension.
+        assert!(super::is_text_bytes(
+            b"# heading\nfn main() { println!(); }\n"
+        ));
+        assert!(super::is_text_bytes(
+            b"{\"json\": true, \"n\": [1, 2, 3]}\n"
+        ));
+        assert!(super::is_text_bytes(b"Apache License\nVersion 2.0\n"));
+        // Empty and binary content is skipped.
+        assert!(!super::is_text_bytes(b""));
+        assert!(!super::is_text_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00"));
+        assert!(!super::is_text_bytes(&[0xff, 0x00, 0x10, 0x20]));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
     fn golden_retrieval_unique_chunk() {
         if !super::model_path().exists()
             || !super::tokenizer_path().exists()
@@ -700,5 +1033,68 @@ mod tests {
             margin > (top.abs() as f64) * 0.01,
             "expected a clear (>1%) margin, got {top} vs {second}"
         );
+    }
+
+    /// Retrieval quality on the project's real `docs/` corpus (chunk-level recall@k).
+    ///
+    /// Unlike a synthetic fixture, these documents share a lot of wording
+    /// (two whitepapers plus a companion guide), so this exercises the model on
+    /// genuinely ambiguous material. Every labeled query carries a `needle`
+    /// that appears in exactly one chunk, and recall is scored against the
+    /// **chunk-level** ranking (`Index::search`), not the per-document rollup,
+    /// so a document retrieved for the wrong chunk does not count.
+    ///
+    /// Run with output visible via `cargo run -p ipi-cli -- eval`, or
+    /// `cargo test -p ipi-core -- --nocapture`.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn recall_at_k_labeled_corpus() {
+        if !super::model_path().exists()
+            || !super::tokenizer_path().exists()
+            || !super::ort_dylib_path().exists()
+        {
+            eprintln!("model assets not present; skipping recall@k test");
+            return;
+        }
+
+        let mut model = super::EmbeddingModel::load_default().expect("load model");
+        let docs_dir = super::eval::default_docs_dir();
+        if !docs_dir.is_dir() {
+            eprintln!("docs/ not present; skipping recall@k test");
+            return;
+        }
+        let report = super::eval::evaluate(&mut model, &docs_dir).expect("evaluate recall");
+
+        let (recall1, recall3, recall5, recall_all) = (
+            report.recall_at(1),
+            report.recall_at(3),
+            report.recall_at(5),
+            report.recall_at(report.chunk_count),
+        );
+        for row in &report.rows {
+            match row.rank {
+                Some(0) => {}
+                Some(r) if r < 5 => eprintln!(
+                    "chunk recall@1 miss (rank {}): {:?} -> {} [{:?}]",
+                    r + 1,
+                    row.query,
+                    row.expected,
+                    row.needle
+                ),
+                _ => eprintln!(
+                    "chunk recall@5 miss: {:?} -> {} [{:?}], ranked {:?}",
+                    row.query, row.expected, row.needle, row.rank
+                ),
+            }
+        }
+        eprintln!(
+            "corpus: {} docs / {} chunks; recall@1 = {recall1:.3}, recall@3 = {recall3:.3}, recall@5 = {recall5:.3}",
+            report.doc_count, report.chunk_count
+        );
+
+        assert!(recall1 >= 0.3, "chunk recall@1 too low: {recall1:.3}");
+        assert!(recall3 >= 0.6, "chunk recall@3 too low: {recall3:.3}");
+        assert!(recall5 >= 0.7, "chunk recall@5 too low: {recall5:.3}");
+        assert_eq!(recall_all, 1.0, "every labeled chunk should be retrievable");
     }
 }

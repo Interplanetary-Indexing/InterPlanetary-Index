@@ -31,15 +31,28 @@ done
 if command -v python3 >/dev/null 2>&1; then
     python3 - > web/docs.json <<'PY'
 import json, os
+
+def is_text(path):
+    """Match ipi-core's text heuristic: any text file the model can embed."""
+    try:
+        with open(path, "rb") as f:
+            sample = f.read(8192)
+    except OSError:
+        return False
+    if not sample or b"\x00" in sample:
+        return False
+    suspicious = sum(1 for b in sample if b < 9 or (14 <= b < 32) or b == 127)
+    return suspicious * 100 <= len(sample)
+
 entries = []
 for dirpath, dirnames, filenames in os.walk("docs"):
     dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
     for name in sorted(filenames):
         if name.startswith("."):
             continue
-        if os.path.splitext(name)[1].lower() not in (".md", ".txt"):
-            continue
         path = os.path.join(dirpath, name).replace(os.sep, "/")
+        if not is_text(path):
+            continue
         entries.append({"title": name, "url": "/" + path})
 print(json.dumps(entries))
 PY

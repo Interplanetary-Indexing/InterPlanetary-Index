@@ -40,14 +40,19 @@ For the web app, serve the site root: `python3 -m http.server 8080 --directory w
 ### CLI
 
 ```bash
-./target/debug/ipi-cli build                 # index docs/ -> index.ipi
+./target/debug/ipi-cli build                 # index text files under docs/ -> index.ipi
 ./target/debug/ipi-cli search "what is IPI"  # query a saved index
 ./target/debug/ipi-cli "what is IPI"         # shorthand (builds index if missing)
+./target/debug/ipi-cli eval                  # chunk-level retrieval quality (recall@k) over docs/
+./target/debug/ipi-cli eval --k 3            # same, printing recall@1..recall@3
 ```
+
+The CLI indexes **any text-compatible file** under the target directory (detected by
+content, not extension), so formats like `.rs`, `.json`, `.toml`, and extensionless
+text such as `LICENSE` are included; binary files are skipped.
 
 ### Determinism
 
 Embeddings and rankings are deterministic **per platform**. Native and wasm use
 different ONNX Runtime versions, so results can differ slightly between them;
 that is expected and acceptable.
-
