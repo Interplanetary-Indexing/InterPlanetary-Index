@@ -4,12 +4,14 @@
 
 ### TODO (Stage A)
 
+Done:
+
 - [x] Pin + hash-verify model, tokenizer, ONNX Runtime (fetch scripts)
 - [x] Shared embedding + index in `ipi-core` (native + wasm)
 - [x] Local index build + query over `docs/` (CLI and web)
 - [x] Chunk long documents (`chunk_text`, ≤512 tokens per chunk)
 - [x] Store chunk snippets (≤400 bytes) + byte offsets; document-level results
-- [x] Persist the index (bincode; CLI `build`/`search` with `index.ipi`)\
+- [x] Persist the index (bincode; CLI `build`/`search` with `index.ipi`)
 - [x] Define determinism scope: **per platform** — native and wasm may differ
   slightly (different ORT versions); acceptable (see 2026-12-16)
 - [x] Golden retrieval test (per platform): unique planted phrase ranks exactly its chunk first
@@ -18,6 +20,14 @@
 - [X] Document limitations: i32 quantization, fp32 model, 512-token cap,
   per-platform (not cross-platform) determinism
 - [X] Evaluate retrieval quality on a small labeled corpus (recall@k)
+
+Remaining to match the whitepaper's Stage A deliverable
+("embedding, fixed-point k-means, multi-probe retrieval; byte-identical output"):
+
+- [ ] Fixed-point k-means clustering (i64, scale 10⁶)
+- [ ] Multi-probe (Voronoi cell/radius) retrieval
+- [ ] Cross-platform byte-identical output — not pursued; per-platform determinism
+  is the accepted scope ([ADR-0001](../adr/0001-per-platform-determinism.md))
 
 ### 2026-12-15
 

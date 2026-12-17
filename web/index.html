@@ -37,11 +37,13 @@
         <label>Tokenizer (.json): <input id="tokenizer" type="file" /></label><br />
         <button id="runFiles">Load from files &amp; embed</button>
         <button id="clearCache">Clear cached model</button>
+        <button id="clearIndex">Clear saved index</button>
       </p>
     </details>
 
     <script type="module">
       import init, { EmbeddingModel, Index, chunkText } from "./pkg/ipi_wasm.js";
+      import { saveIndex, loadIndex, clearIndex } from "./idb.js";
 
       await init();
 
@@ -51,6 +53,30 @@
 
       const $ = (id) => document.getElementById(id);
       const yieldToUi = () => new Promise((resolve) => setTimeout(resolve, 0));
+      const INDEX_KEY = "current";
+
+      // Persist/restore the built index in IndexedDB (bincode bytes).
+      async function persistIndex() {
+        if (!index || index.len() === 0) return;
+        try {
+          await saveIndex(INDEX_KEY, index.to_bytes());
+        } catch (e) {
+          console.warn("index persistence failed:", e);
+        }
+      }
+
+      async function restoreIndex() {
+        try {
+          const bytes = await loadIndex(INDEX_KEY);
+          if (!bytes || bytes.length === 0) return;
+          index = Index.from_bytes(bytes);
+          $("count").textContent = `${index.len()} entries (restored)`;
+          $("run").disabled = index.len() === 0;
+          status.textContent = `Ready. Restored ${index.len()} entries from browser storage.`;
+        } catch (e) {
+          console.warn("index restore failed:", e);
+        }
+      }
 
       // Mirror ipi-core's text heuristic: nomic-embed-text embeds text, so skip
       // binaries (images, archives, models) by content rather than extension.
@@ -114,6 +140,7 @@
         status.textContent = "Ready. Click Build index (uses ./docs if nothing is selected).";
         progress.value = 1;
         $("build").disabled = false;
+        await restoreIndex();
       }
 
       async function buildFromManifest() {
@@ -152,6 +179,7 @@
           }
           $("count").textContent = `${index.len()} entries`;
           $("run").disabled = index.len() === 0;
+          await persistIndex();
           status.textContent = `Ready. Indexed ${index.len()} bundled docs.`;
           return true;
         } catch (e) {
@@ -221,6 +249,7 @@
           $("count").textContent = `${index.len()} entries`;
           out.textContent = `indexed ${index.len()} entries`;
           $("run").disabled = index.len() === 0;
+          await persistIndex();
         } catch (e) {
           out.textContent = "error: " + e;
         } finally {
@@ -265,6 +294,15 @@
       $("clearCache").addEventListener("click", async () => {
         if ("caches" in window) await caches.delete(CACHE);
         status.textContent = "Cache cleared. Reload to re-download.";
+      });
+
+      $("clearIndex").addEventListener("click", async () => {
+        await clearIndex(INDEX_KEY);
+        index = new Index();
+        $("count").textContent = "";
+        $("run").disabled = true;
+        out.textContent = "";
+        status.textContent = "Saved index cleared.";
       });
 
       loadDefault();

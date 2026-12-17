@@ -1,0 +1,11 @@
+{
+  "name": "ipi-wasm-tests",
+  "private": true,
+  "description": "Headless browser tests for the IPI wasm build",
+  "scripts": {
+    "test:wasm": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.55.0"
+  }
+}

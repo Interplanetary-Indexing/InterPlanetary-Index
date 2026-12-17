@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>IPI wasm runtime test</title>
+    <style>
+      body { font-family: ui-monospace, monospace; margin: 2rem; }
+      pre { white-space: pre-wrap; }
+    </style>
+  </head>
+  <body>
+    <h1>IPI wasm runtime test</h1>
+    <p>Exercises the wasm Index (search + serialization) and IndexedDB persistence.</p>
+    <pre id="log">running…</pre>
+
+    <script type="module">
+      import init, { Index, chunkText } from "./pkg/ipi_wasm.js";
+      import { saveIndex, loadIndex, clearIndex } from "./idb.js";
+
+      const log = document.getElementById("log");
+      const passed = [];
+
+      function check(name, condition) {
+        if (!condition) throw new Error("check failed: " + name);
+        passed.push(name);
+      }
+
+      // Playwright waits on this promise and asserts `ok`/`checks`.
+      window.__wasmTest = (async () => {
+        await init();
+        const encoder = new TextEncoder();
+
+        // Runtime + ranking with synthetic vectors (no model needed).
+        let index = new Index();
+        index.add("alpha", encoder.encode("alpha document"), [10, 0, 0]);
+        index.add("beta", encoder.encode("beta document"), [0, 10, 0]);
+        index.add("gamma", encoder.encode("gamma document"), [0, 0, 10]);
+        check("index-len", index.len() === 3);
+
+        const chunked = JSON.parse(chunkText("x".repeat(4000)));
+        check("chunk-text", chunked.length > 1);
+
+        const hits = JSON.parse(index.search([10, 0, 0], 2));
+        check("search-top1", hits[0].title === "alpha");
+
+        const docs = JSON.parse(index.searchDocuments([0, 10, 0], 1));
+        check("search-documents", docs.length === 1 && docs[0].title === "beta");
+
+        // Browser-side persistence: bytes -> IndexedDB -> Index.from_bytes.
+        await clearIndex("wasm-test");
+        await saveIndex("wasm-test", index.to_bytes());
+        const bytes = await loadIndex("wasm-test");
+        check("idb-saved", bytes instanceof Uint8Array && bytes.length > 0);
+
+        index = Index.from_bytes(bytes);
+        check("restored-len", index.len() === 3);
+        const restored = JSON.parse(index.search([0, 0, 10], 1));
+        check("restored-search", restored[0].title === "gamma");
+
+        await clearIndex("wasm-test");
+        check("idb-cleared", (await loadIndex("wasm-test")) === null);
+
+        return { ok: true, checks: passed };
+      })().catch((error) => ({ ok: false, error: String(error), checks: passed }));
+
+      window.__wasmTest.then((result) => {
+        log.textContent = JSON.stringify(result, null, 2);
+      });
+    </script>
+  </body>
+</html>

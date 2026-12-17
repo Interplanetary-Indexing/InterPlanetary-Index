@@ -70,5 +70,19 @@ the index file. The sample script accepts a custom folder and document cap, e.g.
 ### Determinism
 
 Embeddings and rankings are deterministic **per platform**. Native and wasm use
-different ONNX Runtime versions, so results can differ slightly between them;
-that is expected and acceptable.
+different ONNX Runtime versions/backends, so results can differ slightly between
+them; that is expected and acceptable. Canonical index artifacts are produced and
+signed by the **native client**; the wasm client is for querying and verification.
+See [ADR-0001](adr/0001-per-platform-determinism.md).
+
+### Limitations
+
+- **Per-platform determinism** — native and wasm output is not byte-identical;
+  canonical artifacts come from the native client
+  ([ADR-0001](adr/0001-per-platform-determinism.md)).
+- **i32 quantization** — embeddings are scaled by 1e6 and stored as `i32`.
+- **fp32 model** — `nomic-embed-text-v1.5-fp32.onnx` (~547 MB).
+- **512-token cap** — chunks are truncated to 512 tokens; longer text is lost.
+- **Brute-force search** — linear scan over all stored vectors; fixed-point
+  k-means / multi-probe retrieval is not implemented yet.
+- **Text only** — Stage A covers the text track; the media track is later.
