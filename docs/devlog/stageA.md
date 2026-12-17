@@ -17,7 +17,7 @@
 - [X] WASM runtime test (headless browser) + browser-side index persistence
 - [X] Document limitations: i32 quantization, fp32 model, 512-token cap,
   per-platform (not cross-platform) determinism
-- [ ] Evaluate retrieval quality on a small labeled corpus (recall@k)
+- [X] Evaluate retrieval quality on a small labeled corpus (recall@k)
 
 ### 2026-12-15
 
@@ -31,4 +31,4 @@ I realized that the search results will only be deterministic per platform since
 
 ### 2026-12-17
 
-The browser engine kept running out of memory trying to process the docs whole, so I had to split each doc into 512-token chunks. This is done in both builds because it improves recall and to maintain portability, but it does increase the size of the index and thus the time to search.
+The browser engine kept running out of memory trying to process the docs whole, so I had to split each doc into 512-token chunks. This is done in both builds because it improves recall and to maintain portability, but it does increase the size of the index and thus the time to search. Indexing now accepts any text-compatible file (detected by content, not extension) so the model can ingest code, JSON, config, license text, and other UTF-8 documents, while binaries are skipped.

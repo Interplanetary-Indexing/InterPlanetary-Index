@@ -54,6 +54,9 @@ jobs:
           bash ./crates/ipi-core/src/fetch_model.sh
           bash ./crates/ipi-core/src/fetch_tokenizer.sh
           bash ./crates/ipi-core/src/fetch_onnxruntime.sh
+      - name: Fetch sample corpus (recall@k)
+        shell: bash
+        run: ./scripts/fetch-sample-corpus.sh
       - run: cargo build --workspace
       - run: cargo test --workspace
 

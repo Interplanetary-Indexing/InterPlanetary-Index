@@ -1,57 +1,13 @@
-use ipi_core::{CHUNK_CHARS, CHUNK_OVERLAP, EmbeddingModel, Index};
+use ipi_core::{EmbeddingModel, Index};
 use std::path::{Path, PathBuf};
-use walkdir::WalkDir;
 
 const DEFAULT_INDEX: &str = "index.ipi";
 const DEFAULT_DOCS: &str = "docs";
+const DEFAULT_SAMPLE: &str = "data/sample";
 const DEFAULT_K: usize = 5;
 
 fn build_index(dir: &Path, model: &mut EmbeddingModel) -> anyhow::Result<Index> {
-    let mut index = Index::new();
-
-    let mut paths: Vec<_> = WalkDir::new(dir)
-        .follow_links(false)
-        .into_iter()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_file())
-        .map(|e| e.path().to_path_buf())
-        .filter(|p| {
-            !p.components()
-                .any(|c| c.as_os_str().to_str().is_some_and(|s| s.starts_with('.')))
-                && matches!(p.extension().and_then(|e| e.to_str()), Some("md" | "txt"))
-        })
-        .collect();
-    paths.sort();
-
-    for path in &paths {
-        let bytes = std::fs::read(path)?;
-        let text = String::from_utf8_lossy(&bytes);
-        let title = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-
-        let spans = ipi_core::chunk_spans(&text, CHUNK_CHARS, CHUNK_OVERLAP);
-        let total = spans.len() as u32;
-        let path_label = path.to_string_lossy();
-        for (i, (start, end)) in spans.iter().enumerate() {
-            let chunk = &text[*start..*end];
-            let vector = model.embed("doc", chunk)?;
-            index.add_chunk(
-                &title,
-                &path_label,
-                &bytes,
-                i as u32,
-                total,
-                *start,
-                *end,
-                chunk,
-                vector,
-            );
-        }
-    }
-
-    Ok(index)
+    ipi_core::build_index(dir, model).map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 fn save_index(index: &Index, path: &Path) -> anyhow::Result<()> {
@@ -113,6 +69,12 @@ fn main() -> anyhow::Result<()> {
                             .ok_or_else(|| anyhow::anyhow!("--out needs a path"))?;
                         out = PathBuf::from(value);
                     }
+                    "--dir" | "--docs" | "-d" => {
+                        let value = iter
+                            .next()
+                            .ok_or_else(|| anyhow::anyhow!("--dir needs a path"))?;
+                        dir = PathBuf::from(value);
+                    }
                     other => dir = PathBuf::from(other),
                 }
             }
@@ -123,6 +85,7 @@ fn main() -> anyhow::Result<()> {
         Some("search") => {
             let mut index_path = PathBuf::from(DEFAULT_INDEX);
             let mut k = DEFAULT_K;
+            let mut docs_dir = PathBuf::from(DEFAULT_DOCS);
             let mut query = Vec::new();
             let mut iter = args[1..].iter();
             while let Some(arg) = iter.next() {
@@ -132,6 +95,12 @@ fn main() -> anyhow::Result<()> {
                             .next()
                             .ok_or_else(|| anyhow::anyhow!("--index needs a path"))?;
                         index_path = PathBuf::from(value);
+                    }
+                    "--dir" | "--docs" | "-d" => {
+                        let value = iter
+                            .next()
+                            .ok_or_else(|| anyhow::anyhow!("--dir needs a path"))?;
+                        docs_dir = PathBuf::from(value);
                     }
                     "--k" | "-k" => {
                         let value = iter
@@ -143,10 +112,58 @@ fn main() -> anyhow::Result<()> {
                 }
             }
             if query.is_empty() {
-                anyhow::bail!("usage: ipi-cli search <query> [--index PATH] [--k N]");
+                anyhow::bail!("usage: ipi-cli search <query> [--index PATH] [--dir PATH] [--k N]");
             }
-            let index = load_or_build(&index_path, Path::new(DEFAULT_DOCS), &mut model)?;
+            let index = load_or_build(&index_path, &docs_dir, &mut model)?;
             run_search(&index, &mut model, &query.join(" "), k)?;
+        }
+        Some("eval") => {
+            let mut k = 5usize;
+            let mut dir = PathBuf::from(DEFAULT_SAMPLE);
+            let mut limit = ipi_core::eval::DEFAULT_QUERIES;
+            let mut iter = args[1..].iter();
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "--k" | "-k" => {
+                        let value = iter
+                            .next()
+                            .ok_or_else(|| anyhow::anyhow!("--k needs a number"))?;
+                        k = value.parse()?;
+                    }
+                    "--dir" | "--docs" | "-d" => {
+                        let value = iter
+                            .next()
+                            .ok_or_else(|| anyhow::anyhow!("--dir needs a path"))?;
+                        dir = PathBuf::from(value);
+                    }
+                    "--limit" | "-n" => {
+                        let value = iter
+                            .next()
+                            .ok_or_else(|| anyhow::anyhow!("--limit needs a number"))?;
+                        limit = value.parse()?;
+                    }
+                    other => anyhow::bail!("unknown eval option: {other}"),
+                }
+            }
+            let report = ipi_core::eval::evaluate_sample(&mut model, &dir, limit)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!(
+                "sample corpus: {} documents, {} chunks, {} queries",
+                report.doc_count,
+                report.chunk_count,
+                report.rows.len()
+            );
+            for n in 1..=k.min(report.rows.len()) {
+                println!("recall@{n}: {:.3}", report.recall_at(n));
+            }
+            for row in &report.rows {
+                if !matches!(row.rank, Some(r) if r < k) {
+                    println!(
+                        "  miss: {:?} -> {:?}, ranked {:?}",
+                        row.query, row.expected, row.rank
+                    );
+                }
+            }
         }
         Some(_) => {
             // Backwards compatible: bare arguments are the query.

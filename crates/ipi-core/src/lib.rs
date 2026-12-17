@@ -439,6 +439,328 @@ mod native {
     }
 
     pub type Result<T> = std::result::Result<T, Error>;
+
+    #[derive(Debug)]
+    pub enum EvalError {
+        Io(std::io::Error),
+        Embed(Error),
+        Label(String),
+    }
+
+    impl std::fmt::Display for EvalError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                EvalError::Io(e) => std::fmt::Display::fmt(e, f),
+                EvalError::Embed(e) => std::fmt::Display::fmt(e, f),
+                EvalError::Label(msg) => f.write_str(msg),
+            }
+        }
+    }
+
+    impl std::error::Error for EvalError {}
+
+    impl From<std::io::Error> for EvalError {
+        fn from(e: std::io::Error) -> Self {
+            EvalError::Io(e)
+        }
+    }
+
+    impl From<Error> for EvalError {
+        fn from(e: Error) -> Self {
+            EvalError::Embed(e)
+        }
+    }
+
+    pub type EvalResult<T> = std::result::Result<T, EvalError>;
+
+    /// Heuristic for "is this a text file the model can embed?".
+    ///
+    /// Nomic's text model embeds UTF-8 text; binaries (images, archives,
+    /// objects, models) are rejected by content, not by extension, so any text
+    /// format (`.rs`, `.json`, `.toml`, `.csv`, `LICENSE`, …) is accepted.
+    pub fn is_text_bytes(bytes: &[u8]) -> bool {
+        if bytes.is_empty() {
+            return false;
+        }
+        let mut suspicious = 0usize;
+        for &b in bytes {
+            if b == 0 {
+                return false;
+            }
+            // Control bytes other than tab (9), LF (10), VT (11), FF (12), CR (13).
+            if b < 0x09 || (0x0e..0x20).contains(&b) || b == 0x7f {
+                suspicious += 1;
+            }
+        }
+        // Tolerate a tiny amount of noise; reject when it looks binary.
+        suspicious * 100 <= bytes.len()
+    }
+
+    fn collect_files(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+        fn visit(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+            for entry in std::fs::read_dir(dir)? {
+                let entry = entry?;
+                if entry.file_name().to_string_lossy().starts_with('.') {
+                    continue;
+                }
+                let path = entry.path();
+                let file_type = entry.file_type()?;
+                if file_type.is_dir() {
+                    visit(&path, out)?;
+                } else if file_type.is_file() {
+                    out.push(path);
+                }
+            }
+            Ok(())
+        }
+        let mut paths = Vec::new();
+        visit(dir, &mut paths)?;
+        paths.sort();
+        Ok(paths)
+    }
+
+    /// Read a file only if it looks like text; `None` means "skip (binary/empty)".
+    fn read_text_file(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+        use std::io::Read;
+        let mut file = std::fs::File::open(path)?;
+        let mut sample = vec![0u8; 8192];
+        let n = file.read(&mut sample)?;
+        if n == 0 || !is_text_bytes(&sample[..n]) {
+            return Ok(None);
+        }
+        sample.truncate(n);
+        file.read_to_end(&mut sample)?;
+        Ok(Some(sample))
+    }
+
+    /// Build an index from every text-compatible file under `dir` (recursively).
+    pub fn build_index(dir: &Path, model: &mut EmbeddingModel) -> EvalResult<super::Index> {
+        let mut index = super::Index::new();
+        for path in collect_files(dir)? {
+            let Some(bytes) = read_text_file(&path)? else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&bytes);
+            let title = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let spans = super::chunk_spans(&text, super::CHUNK_CHARS, super::CHUNK_OVERLAP);
+            let total = spans.len() as u32;
+            let path_label = path.to_string_lossy();
+            for (i, (start, end)) in spans.iter().enumerate() {
+                let chunk = &text[*start..*end];
+                let vector = model.embed("doc", chunk)?;
+                index.add_chunk(
+                    &title,
+                    &path_label,
+                    &bytes,
+                    i as u32,
+                    total,
+                    *start,
+                    *end,
+                    chunk,
+                    vector,
+                );
+            }
+        }
+        Ok(index)
+    }
+
+    /// Retrieval-quality evaluation over a small real corpus (the sample
+    /// dataset fetched by `scripts/fetch-sample-corpus.sh`).
+    ///
+    /// Relevance is derived automatically: for an evenly spaced selection of
+    /// documents, a short content-word query is built from each and the chunk
+    /// that best matches it is the single relevant result. Recall is scored
+    /// against the chunk-level ranking, so the correct chunk must be found.
+    pub mod eval {
+        use std::path::{Path, PathBuf};
+
+        use super::{EmbeddingModel, EvalResult, build_index};
+
+        /// Default number of documents sampled to produce queries.
+        pub const DEFAULT_QUERIES: usize = 30;
+        /// Content words taken from each document to form a query.
+        pub const QUERY_TERMS: usize = 4;
+
+        /// Per-query result: the derived query, its source document, and the
+        /// 0-based rank of the relevant chunk (`None` = not found).
+        #[derive(Debug, Clone)]
+        pub struct RecallRow {
+            pub query: String,
+            pub expected: String,
+            pub rank: Option<usize>,
+        }
+
+        #[derive(Debug, Clone)]
+        pub struct RecallReport {
+            pub doc_count: usize,
+            pub chunk_count: usize,
+            pub rows: Vec<RecallRow>,
+        }
+
+        impl RecallReport {
+            /// Fraction of queries whose correct chunk ranks within the top `k`.
+            pub fn recall_at(&self, k: usize) -> f64 {
+                if self.rows.is_empty() {
+                    return 0.0;
+                }
+                let hits = self
+                    .rows
+                    .iter()
+                    .filter(|row| matches!(row.rank, Some(r) if r < k))
+                    .count();
+                hits as f64 / self.rows.len() as f64
+            }
+        }
+
+        /// Workspace sample corpus (`data/sample`, or `IPI_SAMPLE_DIR`).
+        pub fn default_sample_dir() -> PathBuf {
+            if let Ok(dir) = std::env::var("IPI_SAMPLE_DIR") {
+                return PathBuf::from(dir);
+            }
+            let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+            let candidate = manifest.join("..").join("..").join("data").join("sample");
+            if candidate.is_dir() {
+                candidate
+            } else {
+                PathBuf::from("data/sample")
+            }
+        }
+
+        /// Simple English/SMS stopwords dropped from generated queries.
+        const STOPWORDS: &[&str] = &[
+            "the", "and", "for", "you", "your", "are", "was", "were", "have", "has", "had", "this",
+            "that", "these", "those", "with", "from", "they", "them", "their", "there", "here",
+            "what", "when", "where", "who", "how", "why", "will", "would", "can", "could",
+            "should", "just", "get", "got", "out", "about", "into", "over", "after", "before",
+            "not", "but", "all", "any", "some", "one", "two", "also", "very", "more", "most",
+            "much", "many", "now", "than", "then", "been", "being", "does", "did", "doing", "done",
+            "his", "her", "its", "our", "whom", "she", "him", "http", "www", "com", "dont", "cant",
+            "wont", "youre", "thats", "pls", "plz", "okay",
+        ];
+
+        /// Build a query from a document's distinct content words.
+        fn keyword_query(text: &str) -> Option<(String, Vec<String>)> {
+            let mut seen = std::collections::HashSet::new();
+            let mut terms = Vec::new();
+            for raw in text.split(|c: char| !c.is_alphanumeric()) {
+                let word = raw.to_lowercase();
+                if word.len() < 3 || STOPWORDS.contains(&word.as_str()) {
+                    continue;
+                }
+                if seen.insert(word.clone()) {
+                    terms.push(word);
+                    if terms.len() >= QUERY_TERMS {
+                        break;
+                    }
+                }
+            }
+            if terms.len() < 2 {
+                return None;
+            }
+            Some((terms.join(" "), terms))
+        }
+
+        /// Chunk(s) of a document that best match the query terms.
+        fn best_chunks(text: &str, spans: &[(usize, usize)], terms: &[String]) -> Vec<u32> {
+            let mut best = 0;
+            let mut out = Vec::new();
+            for (i, (start, end)) in spans.iter().enumerate() {
+                let chunk = text[*start..*end].to_lowercase();
+                let count = terms
+                    .iter()
+                    .filter(|term| chunk.contains(term.as_str()))
+                    .count();
+                if count == 0 {
+                    continue;
+                }
+                if count > best {
+                    best = count;
+                    out.clear();
+                    out.push(i as u32);
+                } else if count == best {
+                    out.push(i as u32);
+                }
+            }
+            out
+        }
+
+        /// Build a chunk index over `sample_dir` and score `query_count` derived
+        /// queries (evenly sampled across the documents).
+        pub fn evaluate_sample(
+            model: &mut EmbeddingModel,
+            sample_dir: &Path,
+            query_count: usize,
+        ) -> EvalResult<RecallReport> {
+            use std::collections::HashSet;
+
+            let index = build_index(sample_dir, model)?;
+            if index.is_empty() {
+                return Err(crate::EvalError::Label(format!(
+                    "no text documents found in {}",
+                    sample_dir.display()
+                )));
+            }
+
+            let doc_count = index
+                .entries
+                .iter()
+                .map(|entry| entry.doc_id.as_str())
+                .collect::<HashSet<_>>()
+                .len();
+            let chunk_count = index.len();
+
+            // Unique documents (title -> path); chunks of a doc share a path.
+            let mut docs: Vec<(&str, &str)> = Vec::new();
+            let mut seen = HashSet::new();
+            for entry in &index.entries {
+                if seen.insert(entry.title.as_str()) {
+                    docs.push((entry.title.as_str(), entry.path.as_str()));
+                }
+            }
+            docs.sort_unstable();
+
+            let wanted = query_count.min(docs.len());
+            let mut rows = Vec::with_capacity(wanted);
+            for i in 0..wanted {
+                let doc_idx = i * docs.len() / wanted;
+                let (title, path) = docs[doc_idx];
+
+                let bytes = std::fs::read(path)?;
+                let text = String::from_utf8_lossy(&bytes);
+                let Some((query, terms)) = keyword_query(&text) else {
+                    continue;
+                };
+
+                // The chunk(s) best matching the query terms are relevant.
+                let spans = crate::chunk_spans(&text, crate::CHUNK_CHARS, crate::CHUNK_OVERLAP);
+                let mut targets = best_chunks(&text, &spans, &terms);
+                if targets.is_empty() {
+                    targets = (0..spans.len() as u32).collect();
+                }
+
+                let vector = model.embed("query", &query)?;
+                let hits = index.search(&vector, chunk_count);
+                let rank = hits.iter().position(|(entry, _)| {
+                    entry.title == title && targets.contains(&entry.chunk_index)
+                });
+
+                rows.push(RecallRow {
+                    query,
+                    expected: title.to_string(),
+                    rank,
+                });
+            }
+
+            Ok(RecallReport {
+                doc_count,
+                chunk_count,
+                rows,
+            })
+        }
+    }
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -643,6 +965,23 @@ mod tests {
 
     #[cfg(not(target_family = "wasm"))]
     #[test]
+    fn text_detection_accepts_any_text_and_rejects_binary() {
+        // Any text format is embeddable, regardless of extension.
+        assert!(super::is_text_bytes(
+            b"# heading\nfn main() { println!(); }\n"
+        ));
+        assert!(super::is_text_bytes(
+            b"{\"json\": true, \"n\": [1, 2, 3]}\n"
+        ));
+        assert!(super::is_text_bytes(b"Apache License\nVersion 2.0\n"));
+        // Empty and binary content is skipped.
+        assert!(!super::is_text_bytes(b""));
+        assert!(!super::is_text_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00"));
+        assert!(!super::is_text_bytes(&[0xff, 0x00, 0x10, 0x20]));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
     fn golden_retrieval_unique_chunk() {
         if !super::model_path().exists()
             || !super::tokenizer_path().exists()
@@ -699,6 +1038,72 @@ mod tests {
         assert!(
             margin > (top.abs() as f64) * 0.01,
             "expected a clear (>1%) margin, got {top} vs {second}"
+        );
+    }
+
+    /// Retrieval quality on the small real sample corpus (chunk-level recall@k).
+    ///
+    /// The corpus is the UCI SMS Spam Collection subset fetched by
+    /// `scripts/fetch-sample-corpus.sh`. Relevance is derived automatically: for
+    /// an evenly spaced selection of documents, a short content-word query is
+    /// built from each and the chunk that best matches it is the single relevant
+    /// result. Recall is scored against the **chunk-level** ranking
+    /// (`Index::search`), not the per-document rollup.
+    ///
+    /// The test skips if the corpus has not been fetched. Run with output
+    /// visible via `cargo run -p ipi-cli -- eval`, or
+    /// `cargo test -p ipi-core -- --nocapture`.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn recall_at_k_sample_corpus() {
+        if !super::model_path().exists()
+            || !super::tokenizer_path().exists()
+            || !super::ort_dylib_path().exists()
+        {
+            eprintln!("model assets not present; skipping recall@k test");
+            return;
+        }
+
+        let sample_dir = super::eval::default_sample_dir();
+        if !sample_dir.is_dir() {
+            eprintln!(
+                "data/sample not present; run ./scripts/fetch-sample-corpus.sh; skipping recall@k test"
+            );
+            return;
+        }
+
+        let mut model = super::EmbeddingModel::load_default().expect("load model");
+        let report =
+            super::eval::evaluate_sample(&mut model, &sample_dir, super::eval::DEFAULT_QUERIES)
+                .expect("evaluate recall");
+
+        let (recall1, recall3, recall5, recall_all) = (
+            report.recall_at(1),
+            report.recall_at(3),
+            report.recall_at(5),
+            report.recall_at(report.chunk_count),
+        );
+        for row in &report.rows {
+            if !matches!(row.rank, Some(r) if r < 5) {
+                eprintln!(
+                    "recall@5 miss: {:?} -> {:?}, ranked {:?}",
+                    row.query, row.expected, row.rank
+                );
+            }
+        }
+        eprintln!(
+            "sample corpus: {} docs / {} chunks / {} queries; recall@1 = {recall1:.3}, recall@3 = {recall3:.3}, recall@5 = {recall5:.3}",
+            report.doc_count,
+            report.chunk_count,
+            report.rows.len()
+        );
+
+        assert!(recall1 >= 0.80, "chunk recall@1 too low: {recall1:.3}");
+        assert!(recall3 >= 0.85, "chunk recall@3 too low: {recall3:.3}");
+        assert!(recall5 >= 0.85, "chunk recall@5 too low: {recall5:.3}");
+        assert_eq!(
+            recall_all, 1.0,
+            "every relevant chunk should be retrievable"
         );
     }
 }
