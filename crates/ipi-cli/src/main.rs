@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 const DEFAULT_INDEX: &str = "index.ipi";
 const DEFAULT_DOCS: &str = "docs";
+const DEFAULT_SAMPLE: &str = "data/sample";
 const DEFAULT_K: usize = 5;
 
 fn build_index(dir: &Path, model: &mut EmbeddingModel) -> anyhow::Result<Index> {
@@ -68,6 +69,12 @@ fn main() -> anyhow::Result<()> {
                             .ok_or_else(|| anyhow::anyhow!("--out needs a path"))?;
                         out = PathBuf::from(value);
                     }
+                    "--dir" | "--docs" | "-d" => {
+                        let value = iter
+                            .next()
+                            .ok_or_else(|| anyhow::anyhow!("--dir needs a path"))?;
+                        dir = PathBuf::from(value);
+                    }
                     other => dir = PathBuf::from(other),
                 }
             }
@@ -78,6 +85,7 @@ fn main() -> anyhow::Result<()> {
         Some("search") => {
             let mut index_path = PathBuf::from(DEFAULT_INDEX);
             let mut k = DEFAULT_K;
+            let mut docs_dir = PathBuf::from(DEFAULT_DOCS);
             let mut query = Vec::new();
             let mut iter = args[1..].iter();
             while let Some(arg) = iter.next() {
@@ -87,6 +95,12 @@ fn main() -> anyhow::Result<()> {
                             .next()
                             .ok_or_else(|| anyhow::anyhow!("--index needs a path"))?;
                         index_path = PathBuf::from(value);
+                    }
+                    "--dir" | "--docs" | "-d" => {
+                        let value = iter
+                            .next()
+                            .ok_or_else(|| anyhow::anyhow!("--dir needs a path"))?;
+                        docs_dir = PathBuf::from(value);
                     }
                     "--k" | "-k" => {
                         let value = iter
@@ -98,46 +112,56 @@ fn main() -> anyhow::Result<()> {
                 }
             }
             if query.is_empty() {
-                anyhow::bail!("usage: ipi-cli search <query> [--index PATH] [--k N]");
+                anyhow::bail!("usage: ipi-cli search <query> [--index PATH] [--dir PATH] [--k N]");
             }
-            let index = load_or_build(&index_path, Path::new(DEFAULT_DOCS), &mut model)?;
+            let index = load_or_build(&index_path, &docs_dir, &mut model)?;
             run_search(&index, &mut model, &query.join(" "), k)?;
         }
         Some("eval") => {
             let mut k = 5usize;
+            let mut dir = PathBuf::from(DEFAULT_SAMPLE);
+            let mut limit = ipi_core::eval::DEFAULT_QUERIES;
             let mut iter = args[1..].iter();
             while let Some(arg) = iter.next() {
-                if arg == "--k" || arg == "-k" {
-                    let value = iter
-                        .next()
-                        .ok_or_else(|| anyhow::anyhow!("--k needs a number"))?;
-                    k = value.parse()?;
+                match arg.as_str() {
+                    "--k" | "-k" => {
+                        let value = iter
+                            .next()
+                            .ok_or_else(|| anyhow::anyhow!("--k needs a number"))?;
+                        k = value.parse()?;
+                    }
+                    "--dir" | "--docs" | "-d" => {
+                        let value = iter
+                            .next()
+                            .ok_or_else(|| anyhow::anyhow!("--dir needs a path"))?;
+                        dir = PathBuf::from(value);
+                    }
+                    "--limit" | "-n" => {
+                        let value = iter
+                            .next()
+                            .ok_or_else(|| anyhow::anyhow!("--limit needs a number"))?;
+                        limit = value.parse()?;
+                    }
+                    other => anyhow::bail!("unknown eval option: {other}"),
                 }
             }
-            let report = ipi_core::eval::evaluate(&mut model, Path::new(DEFAULT_DOCS))
+            let report = ipi_core::eval::evaluate_sample(&mut model, &dir, limit)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             println!(
-                "docs/ corpus: {} documents, {} chunks, {} queries",
+                "sample corpus: {} documents, {} chunks, {} queries",
                 report.doc_count,
                 report.chunk_count,
                 report.rows.len()
             );
-            for n in 1..=k.min(report.chunk_count) {
+            for n in 1..=k.min(report.rows.len()) {
                 println!("recall@{n}: {:.3}", report.recall_at(n));
             }
             for row in &report.rows {
-                match row.rank {
-                    Some(rank) => println!(
-                        "  chunk rank {:<3} {:?} -> {} ({:?})",
-                        rank + 1,
-                        row.query,
-                        row.expected,
-                        row.needle
-                    ),
-                    None => println!(
-                        "  chunk missing {:?} -> {} ({:?})",
-                        row.query, row.expected, row.needle
-                    ),
+                if !matches!(row.rank, Some(r) if r < k) {
+                    println!(
+                        "  miss: {:?} -> {:?}, ranked {:?}",
+                        row.query, row.expected, row.rank
+                    );
                 }
             }
         }

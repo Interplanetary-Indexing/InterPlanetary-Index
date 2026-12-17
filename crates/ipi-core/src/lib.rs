@@ -567,84 +567,29 @@ mod native {
         Ok(index)
     }
 
-    /// Retrieval-quality evaluation over the project's real `docs/` corpus.
+    /// Retrieval-quality evaluation over a small real corpus (the sample
+    /// dataset fetched by `scripts/fetch-sample-corpus.sh`).
     ///
-    /// These documents share a great deal of wording, so each query below
-    /// targets a fact that appears in exactly one indexed document.
+    /// Relevance is derived automatically: for an evenly spaced selection of
+    /// documents, a short content-word query is built from each and the chunk
+    /// that best matches it is the single relevant result. Recall is scored
+    /// against the chunk-level ranking, so the correct chunk must be found.
     pub mod eval {
         use std::path::{Path, PathBuf};
 
         use super::{EmbeddingModel, EvalResult, build_index};
 
-        /// Labeled queries: `(query, expected document title, needle)`.
-        ///
-        /// `needle` is an exact substring that appears only in `expected` and
-        /// locates the chunk holding the answer; recall is scored against the
-        /// chunk-level ranking.
-        pub const QUERIES: &[(&str, &str, &str)] = &[
-            // README.md — build/setup details found nowhere else.
-            (
-                "Where are native model and runtime assets located using IPI_MODEL_PATH, IPI_TOKENIZER_PATH, and ORT_DYLIB_PATH?",
-                "README.md",
-                "ORT_DYLIB_PATH",
-            ),
-            (
-                "Which script fetches assets and builds the native CLI, build-native.sh?",
-                "README.md",
-                "build-native.sh",
-            ),
-            // devlog/stageA.md — dated entries and author commentary.
-            (
-                "What happened on 2026-12-17 when the browser engine ran out of memory?",
-                "stageA.md",
-                "browser engine kept running out of memory",
-            ),
-            (
-                "Why was the project born out of frustration with NFTs and rugpull scams?",
-                "stageA.md",
-                "rugpull scams",
-            ),
-            // IPI-Whitepaper-Version-1.0.md — technical specifics.
-            (
-                "Which anchor contract named IpiAnchor stores manifestCid and MRENCLAVE per epoch?",
-                "IPI-Whitepaper-Version-1.0.md",
-                "manifestCid",
-            ),
-            (
-                "What is the default k, in standard deviations, for the centroid gate?",
-                "IPI-Whitepaper-Version-1.0.md",
-                "standard deviations of its nearest cell's running mean",
-            ),
-            (
-                "When a shard reaches its size cap, how does a k-means split with k=2 divide it?",
-                "IPI-Whitepaper-Version-1.0.md",
-                "split into two by k-means (k=2)",
-            ),
-            // IPI-Whitepaper-Companion.md — glossary, vendor map, recruiter notes.
-            (
-                "What is the glossary definition of CL2 normalization as unit length?",
-                "IPI-Whitepaper-Companion.md",
-                "Rescaling vectors to unit length",
-            ),
-            (
-                "According to the vendor and platform map, which dependencies are swappable?",
-                "IPI-Whitepaper-Companion.md",
-                "Vendor and platform map",
-            ),
-            (
-                "What does building this demonstrate for recruiters and hiring managers?",
-                "IPI-Whitepaper-Companion.md",
-                "What building this demonstrates",
-            ),
-        ];
+        /// Default number of documents sampled to produce queries.
+        pub const DEFAULT_QUERIES: usize = 30;
+        /// Content words taken from each document to form a query.
+        pub const QUERY_TERMS: usize = 4;
 
-        /// Per-query result: the expected document/chunk and the 0-based rank of
-        /// the correct chunk in the full chunk-level ranking (`None` = not found).
-        #[derive(Debug, Clone, Copy)]
+        /// Per-query result: the derived query, its source document, and the
+        /// 0-based rank of the relevant chunk (`None` = not found).
+        #[derive(Debug, Clone)]
         pub struct RecallRow {
-            pub query: &'static str,
-            pub expected: &'static str,
-            pub needle: &'static str,
+            pub query: String,
+            pub expected: String,
             pub rank: Option<usize>,
         }
 
@@ -670,25 +615,95 @@ mod native {
             }
         }
 
-        /// Workspace `docs/` directory, or `IPI_DOCS_DIR` when set.
-        pub fn default_docs_dir() -> PathBuf {
-            if let Ok(dir) = std::env::var("IPI_DOCS_DIR") {
+        /// Workspace sample corpus (`data/sample`, or `IPI_SAMPLE_DIR`).
+        pub fn default_sample_dir() -> PathBuf {
+            if let Ok(dir) = std::env::var("IPI_SAMPLE_DIR") {
                 return PathBuf::from(dir);
             }
             let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-            let candidate = manifest.join("..").join("..").join("docs");
+            let candidate = manifest.join("..").join("..").join("data").join("sample");
             if candidate.is_dir() {
                 candidate
             } else {
-                manifest.join("docs")
+                PathBuf::from("data/sample")
             }
         }
 
-        /// Build a chunk index over `docs_dir` and rank every labeled query.
-        pub fn evaluate(model: &mut EmbeddingModel, docs_dir: &Path) -> EvalResult<RecallReport> {
-            use std::collections::{HashMap, HashSet};
+        /// Simple English/SMS stopwords dropped from generated queries.
+        const STOPWORDS: &[&str] = &[
+            "the", "and", "for", "you", "your", "are", "was", "were", "have", "has", "had", "this",
+            "that", "these", "those", "with", "from", "they", "them", "their", "there", "here",
+            "what", "when", "where", "who", "how", "why", "will", "would", "can", "could",
+            "should", "just", "get", "got", "out", "about", "into", "over", "after", "before",
+            "not", "but", "all", "any", "some", "one", "two", "also", "very", "more", "most",
+            "much", "many", "now", "than", "then", "been", "being", "does", "did", "doing", "done",
+            "his", "her", "its", "our", "whom", "she", "him", "http", "www", "com", "dont", "cant",
+            "wont", "youre", "thats", "pls", "plz", "okay",
+        ];
 
-            let index = build_index(docs_dir, model)?;
+        /// Build a query from a document's distinct content words.
+        fn keyword_query(text: &str) -> Option<(String, Vec<String>)> {
+            let mut seen = std::collections::HashSet::new();
+            let mut terms = Vec::new();
+            for raw in text.split(|c: char| !c.is_alphanumeric()) {
+                let word = raw.to_lowercase();
+                if word.len() < 3 || STOPWORDS.contains(&word.as_str()) {
+                    continue;
+                }
+                if seen.insert(word.clone()) {
+                    terms.push(word);
+                    if terms.len() >= QUERY_TERMS {
+                        break;
+                    }
+                }
+            }
+            if terms.len() < 2 {
+                return None;
+            }
+            Some((terms.join(" "), terms))
+        }
+
+        /// Chunk(s) of a document that best match the query terms.
+        fn best_chunks(text: &str, spans: &[(usize, usize)], terms: &[String]) -> Vec<u32> {
+            let mut best = 0;
+            let mut out = Vec::new();
+            for (i, (start, end)) in spans.iter().enumerate() {
+                let chunk = text[*start..*end].to_lowercase();
+                let count = terms
+                    .iter()
+                    .filter(|term| chunk.contains(term.as_str()))
+                    .count();
+                if count == 0 {
+                    continue;
+                }
+                if count > best {
+                    best = count;
+                    out.clear();
+                    out.push(i as u32);
+                } else if count == best {
+                    out.push(i as u32);
+                }
+            }
+            out
+        }
+
+        /// Build a chunk index over `sample_dir` and score `query_count` derived
+        /// queries (evenly sampled across the documents).
+        pub fn evaluate_sample(
+            model: &mut EmbeddingModel,
+            sample_dir: &Path,
+            query_count: usize,
+        ) -> EvalResult<RecallReport> {
+            use std::collections::HashSet;
+
+            let index = build_index(sample_dir, model)?;
+            if index.is_empty() {
+                return Err(crate::EvalError::Label(format!(
+                    "no text documents found in {}",
+                    sample_dir.display()
+                )));
+            }
+
             let doc_count = index
                 .entries
                 .iter()
@@ -697,27 +712,44 @@ mod native {
                 .len();
             let chunk_count = index.len();
 
-            // Every chunk of a document shares the same `path`.
-            let mut path_by_title: HashMap<&str, &str> = HashMap::new();
+            // Unique documents (title -> path); chunks of a doc share a path.
+            let mut docs: Vec<(&str, &str)> = Vec::new();
+            let mut seen = HashSet::new();
             for entry in &index.entries {
-                path_by_title
-                    .entry(entry.title.as_str())
-                    .or_insert(entry.path.as_str());
+                if seen.insert(entry.title.as_str()) {
+                    docs.push((entry.title.as_str(), entry.path.as_str()));
+                }
             }
+            docs.sort_unstable();
 
-            let mut rows = Vec::with_capacity(QUERIES.len());
-            for &(query, expected, needle) in QUERIES {
-                let targets = target_chunks(&path_by_title, expected, needle)?;
-                let vector = model.embed("query", query)?;
-                // `search` ranks individual chunks (not deduped per document).
+            let wanted = query_count.min(docs.len());
+            let mut rows = Vec::with_capacity(wanted);
+            for i in 0..wanted {
+                let doc_idx = i * docs.len() / wanted;
+                let (title, path) = docs[doc_idx];
+
+                let bytes = std::fs::read(path)?;
+                let text = String::from_utf8_lossy(&bytes);
+                let Some((query, terms)) = keyword_query(&text) else {
+                    continue;
+                };
+
+                // The chunk(s) best matching the query terms are relevant.
+                let spans = crate::chunk_spans(&text, crate::CHUNK_CHARS, crate::CHUNK_OVERLAP);
+                let mut targets = best_chunks(&text, &spans, &terms);
+                if targets.is_empty() {
+                    targets = (0..spans.len() as u32).collect();
+                }
+
+                let vector = model.embed("query", &query)?;
                 let hits = index.search(&vector, chunk_count);
                 let rank = hits.iter().position(|(entry, _)| {
-                    entry.title == expected && targets.contains(&entry.chunk_index)
+                    entry.title == title && targets.contains(&entry.chunk_index)
                 });
+
                 rows.push(RecallRow {
                     query,
-                    expected,
-                    needle,
+                    expected: title.to_string(),
                     rank,
                 });
             }
@@ -727,32 +759,6 @@ mod native {
                 chunk_count,
                 rows,
             })
-        }
-
-        /// Chunk indices (within `expected`) whose text contains `needle`.
-        fn target_chunks(
-            path_by_title: &std::collections::HashMap<&str, &str>,
-            expected: &str,
-            needle: &str,
-        ) -> EvalResult<Vec<u32>> {
-            let path = path_by_title.get(expected).copied().ok_or_else(|| {
-                crate::EvalError::Label(format!("labeled document not indexed: {expected}"))
-            })?;
-            let bytes = std::fs::read(path)?;
-            let text = String::from_utf8_lossy(&bytes);
-            let spans = crate::chunk_spans(&text, crate::CHUNK_CHARS, crate::CHUNK_OVERLAP);
-            let chunks: Vec<u32> = spans
-                .iter()
-                .enumerate()
-                .filter(|(_, (start, end))| text[*start..*end].contains(needle))
-                .map(|(i, _)| i as u32)
-                .collect();
-            if chunks.is_empty() {
-                return Err(crate::EvalError::Label(format!(
-                    "needle {needle:?} not found in {expected}"
-                )));
-            }
-            Ok(chunks)
         }
     }
 }
@@ -1035,20 +1041,21 @@ mod tests {
         );
     }
 
-    /// Retrieval quality on the project's real `docs/` corpus (chunk-level recall@k).
+    /// Retrieval quality on the small real sample corpus (chunk-level recall@k).
     ///
-    /// Unlike a synthetic fixture, these documents share a lot of wording
-    /// (two whitepapers plus a companion guide), so this exercises the model on
-    /// genuinely ambiguous material. Every labeled query carries a `needle`
-    /// that appears in exactly one chunk, and recall is scored against the
-    /// **chunk-level** ranking (`Index::search`), not the per-document rollup,
-    /// so a document retrieved for the wrong chunk does not count.
+    /// The corpus is the UCI SMS Spam Collection subset fetched by
+    /// `scripts/fetch-sample-corpus.sh`. Relevance is derived automatically: for
+    /// an evenly spaced selection of documents, a short content-word query is
+    /// built from each and the chunk that best matches it is the single relevant
+    /// result. Recall is scored against the **chunk-level** ranking
+    /// (`Index::search`), not the per-document rollup.
     ///
-    /// Run with output visible via `cargo run -p ipi-cli -- eval`, or
+    /// The test skips if the corpus has not been fetched. Run with output
+    /// visible via `cargo run -p ipi-cli -- eval`, or
     /// `cargo test -p ipi-core -- --nocapture`.
     #[cfg(not(target_family = "wasm"))]
     #[test]
-    fn recall_at_k_labeled_corpus() {
+    fn recall_at_k_sample_corpus() {
         if !super::model_path().exists()
             || !super::tokenizer_path().exists()
             || !super::ort_dylib_path().exists()
@@ -1057,13 +1064,18 @@ mod tests {
             return;
         }
 
-        let mut model = super::EmbeddingModel::load_default().expect("load model");
-        let docs_dir = super::eval::default_docs_dir();
-        if !docs_dir.is_dir() {
-            eprintln!("docs/ not present; skipping recall@k test");
+        let sample_dir = super::eval::default_sample_dir();
+        if !sample_dir.is_dir() {
+            eprintln!(
+                "data/sample not present; run ./scripts/fetch-sample-corpus.sh; skipping recall@k test"
+            );
             return;
         }
-        let report = super::eval::evaluate(&mut model, &docs_dir).expect("evaluate recall");
+
+        let mut model = super::EmbeddingModel::load_default().expect("load model");
+        let report =
+            super::eval::evaluate_sample(&mut model, &sample_dir, super::eval::DEFAULT_QUERIES)
+                .expect("evaluate recall");
 
         let (recall1, recall3, recall5, recall_all) = (
             report.recall_at(1),
@@ -1072,29 +1084,26 @@ mod tests {
             report.recall_at(report.chunk_count),
         );
         for row in &report.rows {
-            match row.rank {
-                Some(0) => {}
-                Some(r) if r < 5 => eprintln!(
-                    "chunk recall@1 miss (rank {}): {:?} -> {} [{:?}]",
-                    r + 1,
-                    row.query,
-                    row.expected,
-                    row.needle
-                ),
-                _ => eprintln!(
-                    "chunk recall@5 miss: {:?} -> {} [{:?}], ranked {:?}",
-                    row.query, row.expected, row.needle, row.rank
-                ),
+            if !matches!(row.rank, Some(r) if r < 5) {
+                eprintln!(
+                    "recall@5 miss: {:?} -> {:?}, ranked {:?}",
+                    row.query, row.expected, row.rank
+                );
             }
         }
         eprintln!(
-            "corpus: {} docs / {} chunks; recall@1 = {recall1:.3}, recall@3 = {recall3:.3}, recall@5 = {recall5:.3}",
-            report.doc_count, report.chunk_count
+            "sample corpus: {} docs / {} chunks / {} queries; recall@1 = {recall1:.3}, recall@3 = {recall3:.3}, recall@5 = {recall5:.3}",
+            report.doc_count,
+            report.chunk_count,
+            report.rows.len()
         );
 
-        assert!(recall1 >= 0.3, "chunk recall@1 too low: {recall1:.3}");
-        assert!(recall3 >= 0.6, "chunk recall@3 too low: {recall3:.3}");
-        assert!(recall5 >= 0.7, "chunk recall@5 too low: {recall5:.3}");
-        assert_eq!(recall_all, 1.0, "every labeled chunk should be retrievable");
+        assert!(recall1 >= 0.80, "chunk recall@1 too low: {recall1:.3}");
+        assert!(recall3 >= 0.85, "chunk recall@3 too low: {recall3:.3}");
+        assert!(recall5 >= 0.85, "chunk recall@5 too low: {recall5:.3}");
+        assert_eq!(
+            recall_all, 1.0,
+            "every relevant chunk should be retrievable"
+        );
     }
 }

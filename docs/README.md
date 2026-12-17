@@ -43,13 +43,29 @@ For the web app, serve the site root: `python3 -m http.server 8080 --directory w
 ./target/debug/ipi-cli build                 # index text files under docs/ -> index.ipi
 ./target/debug/ipi-cli search "what is IPI"  # query a saved index
 ./target/debug/ipi-cli "what is IPI"         # shorthand (builds index if missing)
-./target/debug/ipi-cli eval                  # chunk-level retrieval quality (recall@k) over docs/
+./target/debug/ipi-cli eval                  # chunk-level recall@k over the sample corpus (data/sample)
 ./target/debug/ipi-cli eval --k 3            # same, printing recall@1..recall@3
+./target/debug/ipi-cli eval --dir data/sample --limit 50   # custom folder / query count
 ```
 
 The CLI indexes **any text-compatible file** under the target directory (detected by
 content, not extension), so formats like `.rs`, `.json`, `.toml`, and extensionless
 text such as `LICENSE` are included; binary files are skipped.
+
+To use a different corpus, fetch the small real sample dataset (UCI SMS Spam
+Collection, capped to a few hundred documents):
+
+```bash
+./scripts/fetch-sample-corpus.sh                          # -> data/sample (300 docs, gitignored)
+./target/debug/ipi-cli build data/sample --out data/sample.ipi
+./target/debug/ipi-cli search "free entry to win" --index data/sample.ipi
+# or let search build from that folder if the index is missing:
+./target/debug/ipi-cli search "free entry to win" --dir data/sample --index data/sample.ipi
+```
+
+`--dir` (alias `--docs`, `-d`) selects the corpus folder; `--index` (`-i`) selects
+the index file. The sample script accepts a custom folder and document cap, e.g.
+`./scripts/fetch-sample-corpus.sh /tmp/sample 100`.
 
 ### Determinism
 
