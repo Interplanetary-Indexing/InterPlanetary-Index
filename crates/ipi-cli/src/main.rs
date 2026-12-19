@@ -7,6 +7,8 @@ const DEFAULT_SAMPLE: &str = "data/sample";
 const DEFAULT_K: usize = 5;
 const DEFAULT_CLUSTERS: usize = 1;
 
+// `k` requests up to k cells; if they can't hold the data under the cap, the
+// builder uses the minimum number of shards needed instead.
 fn build_index(dir: &Path, model: &mut EmbeddingModel, k: usize) -> anyhow::Result<Index> {
     let index = if k <= 1 {
         ipi_core::build_index(dir, model)
@@ -34,14 +36,11 @@ fn load_index(path: &Path) -> anyhow::Result<Index> {
 fn print_structure(index: &Index) {
     let mut sizes: Vec<usize> = Vec::new();
     for shard in &index.shards {
-        for cell in &shard.cells {
-            sizes.push(cell.entries.len());
-        }
+        sizes.push(shard.entries.len());
     }
 
     println!("  entries: {}", index.len());
     println!("  shards:  {}", index.shards.len());
-    println!("  cells:   {}", sizes.len());
     if !sizes.is_empty() {
         let shown = sizes
             .iter()

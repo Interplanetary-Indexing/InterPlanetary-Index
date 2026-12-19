@@ -54,6 +54,10 @@ The CLI indexes **any text-compatible file** under the target directory (detecte
 content, not extension), so formats like `.rs`, `.json`, `.toml`, and extensionless
 text such as `LICENSE` are included; binary files are skipped.
 
+`build --k N` requests up to `N` k-means cells. If `N` shards cannot hold the
+data under the size cap, `N` is ignored and the builder uses the minimum number
+of shards needed.
+
 To use a different corpus, fetch the small real sample dataset (UCI SMS Spam
 Collection, capped to a few hundred documents):
 

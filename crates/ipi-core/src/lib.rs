@@ -1,3 +1,7 @@
+use std::vec;
+
+use std::collections::VecDeque;
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -68,6 +72,9 @@ pub const DIM: usize = 768;
 /// O(seq^2); long documents otherwise exhaust memory (notably in wasm).
 pub const MAX_TOKENS: usize = 512;
 
+/// Default shard byte cap (~50 MB, from the whitepaper).
+pub const SHARD_MAX_BYTES: usize = 50 * 1000 * 1000;
+
 /// Target characters per chunk when indexing long documents.
 pub const CHUNK_CHARS: usize = 1_800;
 /// Overlap between consecutive chunks (characters).
@@ -130,6 +137,112 @@ fn dot(a: &[i32], b: &[i32]) -> i64 {
     a.iter().zip(b).map(|(&x, &y)| x as i64 * y as i64).sum()
 }
 
+/// Serialized-size estimate for one entry (bincode fixed-int encoding).
+fn entry_bytes(entry: &DocEntry) -> usize {
+    // 128 fixed bytes: doc_id len + 64 byte hash, chunk fields (8),
+    // start/end (16), and the title/path/snippet/vector length prefixes (32).
+    128 + entry.title.len() + entry.path.len() + entry.snippet.len() + entry.vector.len() * 4
+}
+
+/// Serialized-size estimate for an empty shard with the given centroid.
+fn shard_base_size(centroid: &[i32]) -> usize {
+    // dim * 4 bytes per i32 + 8 byte shard.size + 8 byte centroid.len
+    // + 8 byte entries_vec.len + 4 byte shard_id + 8 byte max_size
+    // + 136 byte margin.
+    centroid.len() * 4 + 24 + 148
+}
+
+/// Split an oversized shard into two, using `clusterer` and a deterministic
+/// fallback when the split does not actually separate the entries.
+fn split_shard(
+    shard: Shard,
+    clusterer: &dyn clustering::Clusterer,
+    ids: &mut ShardIds,
+) -> Vec<Shard> {
+    if shard.entries.len() < 2 {
+        return vec![shard];
+    }
+    let max_size = shard.max_size;
+    let entry_vectors: Vec<clustering::Vector> = shard
+        .entries
+        .iter()
+        .map(|entry| entry.vector.clone())
+        .collect();
+
+    let metas = clusterer.split(&entry_vectors);
+    let centroids: Vec<clustering::Centroid> = metas.iter().map(|m| m.centroid.clone()).collect();
+    if centroids.len() < 2 {
+        return split_in_half(shard.entries, max_size, ids);
+    }
+
+    let mut buckets: Vec<Vec<DocEntry>> = vec![Vec::new(); centroids.len()];
+    for entry in shard.entries {
+        let target = clustering::nearest_centroid(&centroids, &entry.vector).unwrap_or(0);
+        if let Some(bucket) = buckets.get_mut(target) {
+            bucket.push(entry);
+        }
+    }
+
+    // If one child would be empty, the split did not separate anything.
+    if buckets.iter().any(|bucket| bucket.is_empty()) {
+        let entries: Vec<DocEntry> = buckets.into_iter().flatten().collect();
+        return split_in_half(entries, max_size, ids);
+    }
+
+    metas
+        .iter()
+        .zip(buckets)
+        .map(|(meta, entries)| {
+            let centroid = meta.centroid.vector.clone();
+            let mut child = Shard {
+                shard_id: ids.allocate(),
+                size: shard_base_size(&centroid),
+                max_size,
+                centroid,
+                entries: Vec::new(),
+            };
+            for entry in entries {
+                child.size += entry_bytes(&entry);
+                child.entries.push(entry);
+            }
+            child
+        })
+        .collect()
+}
+
+/// Deterministic fallback: sort by document/chunk and split into two halves.
+fn split_in_half(mut entries: Vec<DocEntry>, max_size: usize, ids: &mut ShardIds) -> Vec<Shard> {
+    entries.sort_by(|a, b| {
+        a.doc_id
+            .cmp(&b.doc_id)
+            .then(a.chunk_index.cmp(&b.chunk_index))
+    });
+    let mid = entries.len() / 2;
+    let right = entries.split_off(mid);
+    let left = entries;
+
+    [left, right]
+        .into_iter()
+        .map(|part| {
+            let vectors: Vec<clustering::Vector> =
+                part.iter().map(|entry| entry.vector.clone()).collect();
+            let centroid = clustering::mean_vector(&vectors);
+            let mut child = Shard {
+                shard_id: ids.allocate(),
+                size: shard_base_size(&centroid),
+                max_size,
+                centroid,
+                entries: Vec::new(),
+            };
+            for entry in part {
+                child.size += entry_bytes(&entry);
+                child.entries.push(entry);
+            }
+            child
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DocEntry {
     pub doc_id: String,
@@ -143,18 +256,33 @@ pub struct DocEntry {
     pub vector: Vec<i32>,
 }
 
-/// A cluster of entries around a centroid (one cell of the corpus).
+/// A storage partition that holds exactly one cell (its centroid + entries).
+///
+/// The cell metadata is bundled into the shard so retrieval never has to go
+/// through an extra `cells` list: a shard *is* one cell.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Cell {
+pub struct Shard {
+    pub shard_id: u32,
+    pub size: usize,
+    pub max_size: usize,
     pub centroid: Vec<i32>,
     pub entries: Vec<DocEntry>,
 }
 
-/// A storage partition holding one or more cells.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Shard {
-    pub shard_id: u32,
-    pub cells: Vec<Cell>,
+struct ShardIds {
+    next: u32,
+}
+
+impl ShardIds {
+    fn new(next: u32) -> Self {
+        Self { next }
+    }
+
+    fn allocate(&mut self) -> u32 {
+        let id = self.next;
+        self.next = self.next.checked_add(1).expect("shard id overflow");
+        id
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -174,43 +302,65 @@ impl Default for Index {
 impl Index {
     pub fn new() -> Self {
         Self {
-            version: 3,
+            version: 4,
             model: "nomic-embed-text-v1.5-fp32".to_string(),
             dim: DIM,
             shards: Vec::new(),
         }
     }
 
-    /// Iterate over every entry across all shards and cells.
+    /// Iterate over every entry across all shards.
     pub fn entries(&self) -> impl Iterator<Item = &DocEntry> {
-        self.shards
-            .iter()
-            .flat_map(|shard| shard.cells.iter())
-            .flat_map(|cell| cell.entries.iter())
+        self.shards.iter().flat_map(|shard| shard.entries.iter())
     }
 
     /// Append an entry to the default (k=1) shard/cell.
     ///
-    /// Clustered builds construct `Shard`/`Cell` values directly (see
+    /// Clustered builds construct `Shard` values directly (see
     /// `build_index_clustered`); this remains the simple append path.
     fn push_entry(&mut self, entry: DocEntry) {
+        let entry_size = entry_bytes(&entry);
         if self.shards.is_empty() {
+            let new_centroid = entry.vector.clone();
             self.shards.push(Shard {
                 shard_id: 0,
-                cells: vec![Cell {
-                    centroid: entry.vector.clone(),
-                    entries: Vec::new(),
-                }],
-            });
-        }
-        let shard = &mut self.shards[0];
-        if shard.cells.is_empty() {
-            shard.cells.push(Cell {
-                centroid: entry.vector.clone(),
+                size: shard_base_size(&new_centroid),
+                // 50 MB shard cap (governance parameter later).
+                max_size: SHARD_MAX_BYTES,
+                centroid: new_centroid,
                 entries: Vec::new(),
             });
         }
-        shard.cells[0].entries.push(entry);
+
+        let mut target = 0usize;
+        let mut best_score = i64::MIN;
+        for (index, shard) in self.shards.iter().enumerate() {
+            let score = dot(&shard.centroid, &entry.vector);
+            if score > best_score {
+                best_score = score;
+                target = index;
+            }
+        }
+
+        self.shards[target].size += entry_size;
+        self.shards[target].entries.push(entry);
+
+        if self.shards[target].size > self.shards[target].max_size
+            && self.shards[target].entries.len() >= 2
+        {
+            let next = self
+                .shards
+                .iter()
+                .map(|shard| shard.shard_id)
+                .max()
+                .unwrap_or(0)
+                .checked_add(1)
+                .expect("shard id overflow");
+            let mut ids = ShardIds::new(next);
+            let shard = self.shards.remove(target);
+            let children = split_shard(shard, &clustering::FixedPointKMeans::default(), &mut ids);
+            self.shards.splice(target..target, children);
+        }
     }
 
     pub fn add(&mut self, title: impl Into<String>, bytes: &[u8], vector: Vec<i32>) {
@@ -265,18 +415,14 @@ impl Index {
     /// vectors. Returns the resulting number of cells.
     pub fn cluster(&mut self, k: usize) -> usize {
         let old = std::mem::take(&mut self.shards);
-        let entries: Vec<DocEntry> = old
-            .into_iter()
-            .flat_map(|shard| shard.cells)
-            .flat_map(|cell| cell.entries)
-            .collect();
+        let entries: Vec<DocEntry> = old.into_iter().flat_map(|shard| shard.entries).collect();
         self.shards = cluster_entries(entries, k, &clustering::FixedPointKMeans::default());
         self.cell_count()
     }
 
-    /// Number of cells across all shards.
+    /// Number of cells across all shards (one cell per shard).
     pub fn cell_count(&self) -> usize {
-        self.shards.iter().map(|shard| shard.cells.len()).sum()
+        self.shards.len()
     }
 
     pub fn len(&self) -> usize {
@@ -330,6 +476,12 @@ impl Index {
 ///
 /// This is the portable cluster step used by both the native build and the wasm
 /// client: it operates only on stored vectors, never the filesystem.
+/// Group `entries` into one shard per k-means cell, splitting any shard that
+/// exceeds its size cap until everything fits.
+///
+/// `k` requests up to `k` k-means cells. If those shards cannot hold the data
+/// under the size cap, `k` is ignored and the builder uses the minimum number of
+/// shards needed.
 pub fn cluster_entries(
     entries: Vec<DocEntry>,
     k: usize,
@@ -339,22 +491,34 @@ pub fn cluster_entries(
         return Vec::new();
     }
 
+    let mut ids = ShardIds::new(0);
+
     let vectors: Vec<clustering::Vector> =
         entries.iter().map(|entry| entry.vector.clone()).collect();
     let clustered = clusterer.build(&vectors, k.max(1));
 
-    let mut cells: Vec<Cell> = clustered
+    let mut shards: Vec<Shard> = clustered
         .iter()
-        .map(|meta| Cell {
-            centroid: meta.centroid.vector.clone(),
-            entries: Vec::new(),
+        .map(|meta| {
+            let centroid = meta.centroid.vector.clone();
+            Shard {
+                shard_id: ids.allocate(),
+                size: shard_base_size(&centroid),
+                max_size: SHARD_MAX_BYTES,
+                centroid,
+                entries: Vec::new(),
+            }
         })
         .collect();
 
-    // Degenerate clusterer output: keep one cell so no entry is dropped.
-    if cells.is_empty() {
-        cells.push(Cell {
-            centroid: clustering::mean_vector(&vectors),
+    // Degenerate clusterer output: keep one shard so no entry is dropped.
+    if shards.is_empty() {
+        let centroid = clustering::mean_vector(&vectors);
+        shards.push(Shard {
+            shard_id: ids.allocate(),
+            size: shard_base_size(&centroid),
+            max_size: SHARD_MAX_BYTES,
+            centroid,
             entries: Vec::new(),
         });
     }
@@ -363,12 +527,27 @@ pub fn cluster_entries(
         clustered.iter().map(|meta| meta.centroid.clone()).collect();
     for entry in entries {
         let target = clustering::nearest_centroid(&centroids, &entry.vector).unwrap_or(0);
-        if let Some(cell) = cells.get_mut(target) {
-            cell.entries.push(entry);
+        if let Some(shard) = shards.get_mut(target) {
+            shard.size += entry_bytes(&entry);
+            shard.entries.push(entry);
         }
     }
 
-    vec![Shard { shard_id: 0, cells }]
+    // Split oversized shards until every shard fits (or cannot be split).
+    let mut queue = VecDeque::from(shards);
+    let mut packed: Vec<Shard> = Vec::new();
+    while let Some(shard) = queue.pop_front() {
+        if shard.size <= shard.max_size || shard.entries.len() < 2 {
+            packed.push(shard);
+            continue;
+        }
+        let children = split_shard(shard, clusterer, &mut ids);
+        for child in children.into_iter().rev() {
+            queue.push_front(child);
+        }
+    }
+
+    packed
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -1094,7 +1273,7 @@ mod tests {
         let restored = super::Index::from_bytes(&bytes).expect("deserialize");
         assert_eq!(restored.len(), 2);
         assert_eq!(restored.dim, super::DIM);
-        assert_eq!(restored.version, 3);
+        assert_eq!(restored.version, 4);
     }
 
     #[test]
@@ -1215,6 +1394,77 @@ mod tests {
         let restored = super::Index::from_bytes(&bytes).expect("deserialize");
         assert_eq!(restored.cell_count(), 2);
         assert_eq!(restored.len(), 3);
+    }
+
+    fn test_entry(id: &str, vector: Vec<i32>) -> super::DocEntry {
+        super::DocEntry {
+            doc_id: id.to_string(),
+            title: String::new(),
+            path: String::new(),
+            chunk_index: 0,
+            chunk_total: 1,
+            start: 0,
+            end: 0,
+            snippet: String::new(),
+            vector,
+        }
+    }
+
+    #[test]
+    fn split_shard_recomputes_child_sizes() {
+        let entries = vec![
+            test_entry("a", vec![1_000_000, 0, 0]),
+            test_entry("b", vec![1_000_000, 0, 0]),
+            test_entry("c", vec![-1_000_000, 0, 0]),
+            test_entry("d", vec![-1_000_000, 0, 0]),
+        ];
+        let shard = super::Shard {
+            shard_id: 1,
+            size: 0,
+            max_size: super::SHARD_MAX_BYTES,
+            centroid: vec![1_000_000, 0, 0],
+            entries,
+        };
+        let mut ids = super::ShardIds::new(10);
+        let children = super::split_shard(
+            shard,
+            &super::clustering::FixedPointKMeans::default(),
+            &mut ids,
+        );
+
+        assert_eq!(children.len(), 2);
+        assert_eq!(children.iter().map(|c| c.entries.len()).sum::<usize>(), 4);
+        assert!(children.iter().all(|c| !c.entries.is_empty()));
+        assert_eq!(children[0].shard_id, 10);
+        assert_eq!(children[1].shard_id, 11);
+        for child in &children {
+            let expected = super::shard_base_size(&child.centroid)
+                + child.entries.iter().map(super::entry_bytes).sum::<usize>();
+            assert_eq!(child.size, expected);
+        }
+    }
+
+    #[test]
+    fn split_shard_falls_back_for_identical_vectors() {
+        let entries = (0..4)
+            .map(|i| test_entry(&i.to_string(), vec![1_000_000, 0, 0]))
+            .collect();
+        let shard = super::Shard {
+            shard_id: 1,
+            size: 0,
+            max_size: super::SHARD_MAX_BYTES,
+            centroid: vec![1_000_000, 0, 0],
+            entries,
+        };
+        let mut ids = super::ShardIds::new(0);
+        let children = super::split_shard(
+            shard,
+            &super::clustering::FixedPointKMeans::default(),
+            &mut ids,
+        );
+
+        assert_eq!(children.len(), 2);
+        assert!(children.iter().all(|c| c.entries.len() == 2));
     }
 
     #[test]
