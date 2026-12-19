@@ -41,6 +41,8 @@ For the web app, serve the site root: `python3 -m http.server 8080 --directory w
 
 ```bash
 ./target/debug/ipi-cli build                 # index text files under docs/ -> index.ipi
+./target/debug/ipi-cli build data/sample --k 8 --out data/sample.ipi  # k-means clusters
+./target/debug/ipi-cli inspect --index data/sample.ipi                 # show shards/cells/sizes
 ./target/debug/ipi-cli search "what is IPI"  # query a saved index
 ./target/debug/ipi-cli "what is IPI"         # shorthand (builds index if missing)
 ./target/debug/ipi-cli eval                  # chunk-level recall@k over the sample corpus (data/sample)

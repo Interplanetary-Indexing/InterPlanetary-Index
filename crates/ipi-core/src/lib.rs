@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub mod clustering;
+
 pub fn version_note() -> &'static str {
     "ipi-core scaffold"
 }
@@ -141,12 +143,26 @@ pub struct DocEntry {
     pub vector: Vec<i32>,
 }
 
+/// A cluster of entries around a centroid (one cell of the corpus).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Cell {
+    pub centroid: Vec<i32>,
+    pub entries: Vec<DocEntry>,
+}
+
+/// A storage partition holding one or more cells.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Shard {
+    pub shard_id: u32,
+    pub cells: Vec<Cell>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Index {
     pub version: u32,
     pub model: String,
     pub dim: usize,
-    pub entries: Vec<DocEntry>,
+    pub shards: Vec<Shard>,
 }
 
 impl Default for Index {
@@ -158,16 +174,48 @@ impl Default for Index {
 impl Index {
     pub fn new() -> Self {
         Self {
-            version: 2,
+            version: 3,
             model: "nomic-embed-text-v1.5-fp32".to_string(),
             dim: DIM,
-            entries: Vec::new(),
+            shards: Vec::new(),
         }
+    }
+
+    /// Iterate over every entry across all shards and cells.
+    pub fn entries(&self) -> impl Iterator<Item = &DocEntry> {
+        self.shards
+            .iter()
+            .flat_map(|shard| shard.cells.iter())
+            .flat_map(|cell| cell.entries.iter())
+    }
+
+    /// Append an entry to the default (k=1) shard/cell.
+    ///
+    /// Clustered builds construct `Shard`/`Cell` values directly (see
+    /// `build_index_clustered`); this remains the simple append path.
+    fn push_entry(&mut self, entry: DocEntry) {
+        if self.shards.is_empty() {
+            self.shards.push(Shard {
+                shard_id: 0,
+                cells: vec![Cell {
+                    centroid: entry.vector.clone(),
+                    entries: Vec::new(),
+                }],
+            });
+        }
+        let shard = &mut self.shards[0];
+        if shard.cells.is_empty() {
+            shard.cells.push(Cell {
+                centroid: entry.vector.clone(),
+                entries: Vec::new(),
+            });
+        }
+        shard.cells[0].entries.push(entry);
     }
 
     pub fn add(&mut self, title: impl Into<String>, bytes: &[u8], vector: Vec<i32>) {
         let text = String::from_utf8_lossy(bytes);
-        self.entries.push(DocEntry {
+        self.push_entry(DocEntry {
             doc_id: hex::encode(Sha256::digest(bytes)),
             title: title.into(),
             path: String::new(),
@@ -193,7 +241,7 @@ impl Index {
         snippet: &str,
         vector: Vec<i32>,
     ) {
-        self.entries.push(DocEntry {
+        self.push_entry(DocEntry {
             doc_id: hex::encode(Sha256::digest(doc_bytes)),
             title: title.to_string(),
             path: path.to_string(),
@@ -206,18 +254,42 @@ impl Index {
         });
     }
 
+    /// Replace the shard layout (used by clustered builds).
+    pub fn set_shards(&mut self, shards: Vec<Shard>) {
+        self.shards = shards;
+    }
+
+    /// Reorganize the current entries into `k` deterministic k-means cells.
+    ///
+    /// Portable (native and wasm): no filesystem access, only the stored
+    /// vectors. Returns the resulting number of cells.
+    pub fn cluster(&mut self, k: usize) -> usize {
+        let old = std::mem::take(&mut self.shards);
+        let entries: Vec<DocEntry> = old
+            .into_iter()
+            .flat_map(|shard| shard.cells)
+            .flat_map(|cell| cell.entries)
+            .collect();
+        self.shards = cluster_entries(entries, k, &clustering::FixedPointKMeans::default());
+        self.cell_count()
+    }
+
+    /// Number of cells across all shards.
+    pub fn cell_count(&self) -> usize {
+        self.shards.iter().map(|shard| shard.cells.len()).sum()
+    }
+
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.entries().count()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.len() == 0
     }
 
     pub fn search(&self, query: &[i32], k: usize) -> Vec<(&DocEntry, i64)> {
         let mut scored: Vec<_> = self
-            .entries
-            .iter()
+            .entries()
             .map(|entry| (entry, dot(&entry.vector, query)))
             .collect();
         scored.sort_by_key(|(_, score)| std::cmp::Reverse(*score));
@@ -228,7 +300,7 @@ impl Index {
     pub fn search_documents(&self, query: &[i32], k: usize) -> Vec<(&DocEntry, i64)> {
         let mut best: std::collections::HashMap<&str, (&DocEntry, i64)> =
             std::collections::HashMap::new();
-        for entry in &self.entries {
+        for entry in self.entries() {
             let score = dot(&entry.vector, query);
             best.entry(entry.doc_id.as_str())
                 .and_modify(|current| {
@@ -254,11 +326,60 @@ impl Index {
     }
 }
 
+/// Group `entries` into `k` deterministic k-means cells inside one shard.
+///
+/// This is the portable cluster step used by both the native build and the wasm
+/// client: it operates only on stored vectors, never the filesystem.
+pub fn cluster_entries(
+    entries: Vec<DocEntry>,
+    k: usize,
+    clusterer: &dyn clustering::Clusterer,
+) -> Vec<Shard> {
+    if entries.is_empty() {
+        return Vec::new();
+    }
+
+    let vectors: Vec<clustering::Vector> =
+        entries.iter().map(|entry| entry.vector.clone()).collect();
+    let clustered = clusterer.build(&vectors, k.max(1));
+
+    let mut cells: Vec<Cell> = clustered
+        .iter()
+        .map(|meta| Cell {
+            centroid: meta.centroid.vector.clone(),
+            entries: Vec::new(),
+        })
+        .collect();
+
+    // Degenerate clusterer output: keep one cell so no entry is dropped.
+    if cells.is_empty() {
+        cells.push(Cell {
+            centroid: clustering::mean_vector(&vectors),
+            entries: Vec::new(),
+        });
+    }
+
+    let centroids: Vec<clustering::Centroid> =
+        clustered.iter().map(|meta| meta.centroid.clone()).collect();
+    for entry in entries {
+        let target = clustering::nearest_centroid(&centroids, &entry.vector).unwrap_or(0);
+        if let Some(cell) = cells.get_mut(target) {
+            cell.entries.push(entry);
+        }
+    }
+
+    vec![Shard { shard_id: 0, cells }]
+}
+
 #[cfg(not(target_family = "wasm"))]
 mod native {
 
     use std::path::{Path, PathBuf};
     use std::sync::OnceLock;
+
+    use sha2::{Digest, Sha256};
+
+    use crate::DocEntry;
 
     use super::{pool_and_quantize, tokenize};
 
@@ -533,9 +654,31 @@ mod native {
         Ok(Some(sample))
     }
 
-    /// Build an index from every text-compatible file under `dir` (recursively).
+    /// Build a default (k=1) index from every text-compatible file under `dir`.
+    ///
+    /// This is one cell in one shard. For clustering, call
+    /// [`build_index_clustered`] with a [`crate::clustering::Clusterer`].
     pub fn build_index(dir: &Path, model: &mut EmbeddingModel) -> EvalResult<super::Index> {
+        build_index_clustered(dir, model, 1, &super::clustering::SingleCell)
+    }
+
+    /// Embed `dir`, cluster the vectors with `clusterer`, and group the result
+    /// into cells within a shard.
+    pub fn build_index_clustered(
+        dir: &Path,
+        model: &mut EmbeddingModel,
+        k: usize,
+        clusterer: &dyn super::clustering::Clusterer,
+    ) -> EvalResult<super::Index> {
+        let entries = collect_entries(dir, model)?;
         let mut index = super::Index::new();
+        index.set_shards(super::cluster_entries(entries, k, clusterer));
+        Ok(index)
+    }
+
+    /// Embed every text chunk under `dir` into `DocEntry` records.
+    fn collect_entries(dir: &Path, model: &mut EmbeddingModel) -> EvalResult<Vec<DocEntry>> {
+        let mut entries = Vec::new();
         for path in collect_files(dir)? {
             let Some(bytes) = read_text_file(&path)? else {
                 continue;
@@ -551,20 +694,20 @@ mod native {
             for (i, (start, end)) in spans.iter().enumerate() {
                 let chunk = &text[*start..*end];
                 let vector = model.embed("doc", chunk)?;
-                index.add_chunk(
-                    &title,
-                    &path_label,
-                    &bytes,
-                    i as u32,
-                    total,
-                    *start,
-                    *end,
-                    chunk,
+                entries.push(DocEntry {
+                    doc_id: hex::encode(Sha256::digest(&bytes)),
+                    title: title.clone(),
+                    path: path_label.to_string(),
+                    chunk_index: i as u32,
+                    chunk_total: total,
+                    start: *start,
+                    end: *end,
+                    snippet: super::snippet_for(chunk),
                     vector,
-                );
+                });
             }
         }
-        Ok(index)
+        Ok(entries)
     }
 
     /// Retrieval-quality evaluation over a small real corpus (the sample
@@ -705,8 +848,7 @@ mod native {
             }
 
             let doc_count = index
-                .entries
-                .iter()
+                .entries()
                 .map(|entry| entry.doc_id.as_str())
                 .collect::<HashSet<_>>()
                 .len();
@@ -715,7 +857,7 @@ mod native {
             // Unique documents (title -> path); chunks of a doc share a path.
             let mut docs: Vec<(&str, &str)> = Vec::new();
             let mut seen = HashSet::new();
-            for entry in &index.entries {
+            for entry in index.entries() {
                 if seen.insert(entry.title.as_str()) {
                     docs.push((entry.title.as_str(), entry.path.as_str()));
                 }
@@ -939,8 +1081,8 @@ mod tests {
         index.add("b.md", b"bbb", vec![0, 1, 0]);
 
         assert_eq!(index.len(), 2);
-        assert_eq!(index.entries[0].doc_id.len(), 64);
-        assert!(!index.entries[0].snippet.is_empty());
+        assert_eq!(index.entries().next().unwrap().doc_id.len(), 64);
+        assert!(!index.entries().next().unwrap().snippet.is_empty());
 
         let hits = index.search(&[1, 0, 0], 1);
         assert_eq!(hits[0].0.title, "a.md");
@@ -950,9 +1092,9 @@ mod tests {
 
         let bytes = index.to_bytes().expect("serialize");
         let restored = super::Index::from_bytes(&bytes).expect("deserialize");
-        assert_eq!(restored.entries.len(), 2);
+        assert_eq!(restored.len(), 2);
         assert_eq!(restored.dim, super::DIM);
-        assert_eq!(restored.version, 2);
+        assert_eq!(restored.version, 3);
     }
 
     #[test]
@@ -1054,6 +1196,27 @@ mod tests {
     /// visible via `cargo run -p ipi-cli -- eval`, or
     /// `cargo test -p ipi-core -- --nocapture`.
     #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn index_cluster_rebuilds_cells_and_persists() {
+        let mut index = super::Index::new();
+        index.add("a.md", b"aaa", vec![10, 0, 0]);
+        index.add("b.md", b"bbb", vec![0, 10, 0]);
+        index.add("c.md", b"ccc", vec![9, 1, 0]);
+
+        let cells = index.cluster(2);
+        assert_eq!(cells, 2);
+        assert_eq!(index.cell_count(), 2);
+        assert_eq!(index.len(), 3);
+
+        let hits = index.search(&[10, 0, 0], 1);
+        assert_eq!(hits[0].0.title, "a.md");
+
+        let bytes = index.to_bytes().expect("serialize");
+        let restored = super::Index::from_bytes(&bytes).expect("deserialize");
+        assert_eq!(restored.cell_count(), 2);
+        assert_eq!(restored.len(), 3);
+    }
+
     #[test]
     fn recall_at_k_sample_corpus() {
         if !super::model_path().exists()

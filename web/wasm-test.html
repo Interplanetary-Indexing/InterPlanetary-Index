@@ -46,6 +46,13 @@
         const docs = JSON.parse(index.searchDocuments([0, 10, 0], 1));
         check("search-documents", docs.length === 1 && docs[0].title === "beta");
 
+        // Clustering is available to the wasm client; probing search is not
+        // implemented here yet.
+        const cells = index.cluster(2);
+        check("cluster-cells", cells === 2 && index.cellCount() === 2);
+        const clustered = JSON.parse(index.search([10, 0, 0], 1));
+        check("cluster-search", clustered[0].title === "alpha");
+
         // Browser-side persistence: bytes -> IndexedDB -> Index.from_bytes.
         await clearIndex("wasm-test");
         await saveIndex("wasm-test", index.to_bytes());

@@ -26,8 +26,6 @@ Remaining to match the whitepaper's Stage A deliverable
 
 - [ ] Fixed-point k-means clustering (i64, scale 10⁶)
 - [ ] Multi-probe (Voronoi cell/radius) retrieval
-- [ ] Cross-platform byte-identical output — not pursued; per-platform determinism
-  is the accepted scope ([ADR-0001](../adr/0001-per-platform-determinism.md))
 
 ### 2026-12-15
 
@@ -42,3 +40,7 @@ I realized that the search results will only be deterministic per platform since
 ### 2026-12-17
 
 The browser engine kept running out of memory trying to process the docs whole, so I had to split each doc into 512-token chunks. This is done in both builds because it improves recall and to maintain portability, but it does increase the size of the index and thus the time to search. Indexing now accepts any text-compatible file (detected by content, not extension) so the model can ingest code, JSON, config, license text, and other UTF-8 documents, while binaries are skipped.
+
+## 2026-12-19
+
+K-means clustering was... fun. The object structure got quite complicated (at least trying to keep track in my head) and I will likely make a diagram to visualize it. I also realized that the Voronoi cells need to be assigned by directional similarity rather than plain Euclidean distance because the query probes by that. It was a minor difference but would have likely caused recall to dip.

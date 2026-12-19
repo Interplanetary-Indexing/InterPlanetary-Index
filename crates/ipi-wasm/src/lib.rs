@@ -119,6 +119,19 @@ impl Index {
         self.inner.is_empty()
     }
 
+    /// Rebuild the index as `k` deterministic k-means cells. Returns the number
+    /// of cells. Query-time probing is left to the caller.
+    #[wasm_bindgen(js_name = cluster)]
+    pub fn cluster(&mut self, k: usize) -> usize {
+        self.inner.cluster(k)
+    }
+
+    /// Number of cells across all shards.
+    #[wasm_bindgen(js_name = cellCount)]
+    pub fn cell_count(&self) -> usize {
+        self.inner.cell_count()
+    }
+
     pub fn search(&self, query: Vec<i32>, k: usize) -> Result<String, JsValue> {
         let hits: Vec<_> = self
             .inner

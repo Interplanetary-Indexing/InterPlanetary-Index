@@ -20,6 +20,7 @@
     <p>
       <label>Docs (any text file): <input id="docs" type="file" multiple /></label>
       <label>or folder: <input id="docsdir" type="file" webkitdirectory /></label>
+      <label>cells (k): <input id="clusters" type="number" value="8" min="1" style="width:4rem" /></label>
       <button id="build" disabled>Build index</button>
       <span id="count"></span>
     </p>
@@ -70,7 +71,7 @@
           const bytes = await loadIndex(INDEX_KEY);
           if (!bytes || bytes.length === 0) return;
           index = Index.from_bytes(bytes);
-          $("count").textContent = `${index.len()} entries (restored)`;
+          $("count").textContent = `${index.len()} entries / ${index.cellCount()} cells (restored)`;
           $("run").disabled = index.len() === 0;
           status.textContent = `Ready. Restored ${index.len()} entries from browser storage.`;
         } catch (e) {
@@ -177,10 +178,12 @@
               await yieldToUi();
             }
           }
-          $("count").textContent = `${index.len()} entries`;
+          const clusters = Number($("clusters").value) || 1;
+          const cells = index.cluster(clusters);
+          $("count").textContent = `${index.len()} entries / ${cells} cells`;
           $("run").disabled = index.len() === 0;
           await persistIndex();
-          status.textContent = `Ready. Indexed ${index.len()} bundled docs.`;
+          status.textContent = `Ready. Indexed ${index.len()} entries into ${cells} cells.`;
           return true;
         } catch (e) {
           status.textContent = "Manifest indexing failed: " + e;
@@ -246,8 +249,10 @@
               await yieldToUi();
             }
           }
-          $("count").textContent = `${index.len()} entries`;
-          out.textContent = `indexed ${index.len()} entries`;
+          const clusters = Number($("clusters").value) || 1;
+          const cells = index.cluster(clusters);
+          $("count").textContent = `${index.len()} entries / ${cells} cells`;
+          out.textContent = `indexed ${index.len()} entries into ${cells} cells`;
           $("run").disabled = index.len() === 0;
           await persistIndex();
         } catch (e) {
