@@ -17,5 +17,7 @@ test("wasm Index runtime and IndexedDB persistence", async ({ page }) => {
   expect(pageErrors, pageErrors.join("\n")).toEqual([]);
   expect(result.ok, JSON.stringify(result)).toBe(true);
   expect(result.checks).toContain("search-top1");
+  expect(result.checks).toContain("probed-stats");
+  expect(result.checks).toContain("exact-stats");
   expect(result.checks).toContain("restored-search");
 });

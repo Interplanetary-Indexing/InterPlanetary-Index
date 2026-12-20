@@ -53,6 +53,8 @@ For the web app, serve the site root: `python3 -m http.server 8080 --directory w
 ./target/debug/ipi-cli build data/sample --k 8 --out data/sample.ipi  # k-means clusters
 ./target/debug/ipi-cli inspect --index data/sample.ipi                 # show shards/cells/sizes
 ./target/debug/ipi-cli search "what is IPI"  # query a saved index
+./target/debug/ipi-cli search "free entry to win" --index data/sample.ipi --probes 2  # multi-probe (top-2 shards)
+./target/debug/ipi-cli search "free entry to win" --index data/sample.ipi --probes 2 --explain  # per-shard scan/prune trace
 ./target/debug/ipi-cli "what is IPI"         # shorthand (builds index if missing)
 ./target/debug/ipi-cli eval                  # chunk-level recall@k over the sample corpus (data/sample)
 ./target/debug/ipi-cli eval --k 3            # same, printing recall@1..recall@3
@@ -62,6 +64,13 @@ For the web app, serve the site root: `python3 -m http.server 8080 --directory w
 The CLI indexes **any text-compatible file** under the target directory (detected by
 content, not extension), so formats like `.rs`, `.json`, `.toml`, and extensionless
 text such as `LICENSE` are included; binary files are skipped.
+
+Every search prints a probe summary such as
+`probes 2 of 8 | shards scanned 2/8 | pruned by radius 0 | vectors 64/300`.
+`--explain` (`-x`) adds one row per probed shard showing its centroid score, cosine
+radius, upper bound, and whether it was scanned or pruned. `--probes 0` (the default)
+is exact: every shard is eligible, but the radius bound can still skip shards. The
+web client exposes the same controls (probes input + "show probes" trace).
 
 `build --k N` requests up to `N` k-means cells. If `N` shards cannot hold the
 data under the size cap, `N` is ignored and the builder uses the minimum number

@@ -68,9 +68,12 @@ fn run_search(
     model: &mut EmbeddingModel,
     query: &str,
     k: usize,
+    probes: usize,
+    explain: bool,
 ) -> anyhow::Result<()> {
     let vector = model.embed("query", query)?;
-    for (entry, score) in index.search_documents(&vector, k) {
+    let (hits, stats) = index.search_documents_with_stats(&vector, k, probes);
+    for (entry, score) in hits {
         println!(
             "{score:>12}  {} [{}/{}]",
             entry.title,
@@ -79,6 +82,35 @@ fn run_search(
         );
         if !entry.snippet.is_empty() {
             println!("              {}", entry.snippet.replace('\n', " "));
+        }
+    }
+
+    let probes_label = if probes == 0 {
+        format!("all {}", stats.shards_probed())
+    } else {
+        format!("{} of {}", stats.shards_probed(), stats.shards_total)
+    };
+    println!();
+    println!(
+        "probes {probes_label}  |  shards scanned {}/{}  |  pruned by radius {}  |  vectors {}/{}",
+        stats.shards_scanned,
+        stats.shards_total,
+        stats.shards_pruned,
+        stats.entries_scanned,
+        stats.entries_total
+    );
+    if explain {
+        println!("  shard  centroid-score       radius        upper  action  entries");
+        for probe in &stats.probes {
+            println!(
+                "  {:<5}  {:>14}  {:>11}  {:>11}  {:<5}  {}",
+                probe.shard,
+                probe.centroid_score,
+                probe.radius,
+                probe.upper,
+                if probe.scanned { "scan" } else { "prune" },
+                probe.entries
+            );
         }
     }
     Ok(())
@@ -127,6 +159,8 @@ fn main() -> anyhow::Result<()> {
         Some("search") => {
             let mut index_path = PathBuf::from(DEFAULT_INDEX);
             let mut k = DEFAULT_K;
+            let mut probes = 0usize;
+            let mut explain = false;
             let mut docs_dir = PathBuf::from(DEFAULT_DOCS);
             let mut query = Vec::new();
             let mut iter = args[1..].iter();
@@ -150,14 +184,23 @@ fn main() -> anyhow::Result<()> {
                             .ok_or_else(|| anyhow::anyhow!("--k needs a number"))?;
                         k = value.parse()?;
                     }
+                    "--probes" | "-p" => {
+                        let value = iter
+                            .next()
+                            .ok_or_else(|| anyhow::anyhow!("--probes needs a number"))?;
+                        probes = value.parse()?;
+                    }
+                    "--explain" | "-x" => explain = true,
                     other => query.push(other.to_string()),
                 }
             }
             if query.is_empty() {
-                anyhow::bail!("usage: ipi-cli search <query> [--index PATH] [--dir PATH] [--k N]");
+                anyhow::bail!(
+                    "usage: ipi-cli search <query> [--index PATH] [--dir PATH] [--k N] [--probes N] [--explain]"
+                );
             }
             let index = load_or_build(&index_path, &docs_dir, &mut model)?;
-            run_search(&index, &mut model, &query.join(" "), k)?;
+            run_search(&index, &mut model, &query.join(" "), k, probes, explain)?;
         }
         Some("eval") => {
             let mut k = 5usize;
@@ -232,7 +275,7 @@ fn main() -> anyhow::Result<()> {
                 Path::new(DEFAULT_DOCS),
                 &mut model,
             )?;
-            run_search(&index, &mut model, &args.join(" "), DEFAULT_K)?;
+            run_search(&index, &mut model, &args.join(" "), DEFAULT_K, 0, false)?;
         }
         None => {
             let index = build_index(Path::new(DEFAULT_DOCS), &mut model, DEFAULT_CLUSTERS)?;

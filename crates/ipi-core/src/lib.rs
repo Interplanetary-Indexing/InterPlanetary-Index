@@ -137,6 +137,19 @@ fn dot(a: &[i32], b: &[i32]) -> i64 {
     a.iter().zip(b).map(|(&x, &y)| x as i64 * y as i64).sum()
 }
 
+/// k-th best document score seen so far (used for document-level pruning).
+fn kth_document_score(
+    best: &std::collections::HashMap<&str, (&DocEntry, i64)>,
+    k: usize,
+) -> Option<i64> {
+    if k == 0 || best.len() < k {
+        return None;
+    }
+    let mut scores: Vec<i64> = best.values().map(|(_, score)| *score).collect();
+    scores.sort_unstable_by(|a, b| b.cmp(a));
+    scores.get(k - 1).copied()
+}
+
 /// Serialized-size estimate for one entry (bincode fixed-int encoding).
 fn entry_bytes(entry: &DocEntry) -> usize {
     // 128 fixed bytes: doc_id len + 64 byte hash, chunk fields (8),
@@ -148,8 +161,17 @@ fn entry_bytes(entry: &DocEntry) -> usize {
 fn shard_base_size(centroid: &[i32]) -> usize {
     // dim * 4 bytes per i32 + 8 byte shard.size + 8 byte centroid.len
     // + 8 byte entries_vec.len + 4 byte shard_id + 8 byte max_size
-    // + 136 byte margin.
-    centroid.len() * 4 + 24 + 148
+    // + 8 byte radius + 136 byte margin.
+    centroid.len() * 4 + 24 + 156
+}
+
+/// Max cosine distance (`UNIT_SQ - dot`) from `centroid` to any member.
+fn shard_radius(centroid: &[i32], entries: &[DocEntry]) -> i64 {
+    entries
+        .iter()
+        .map(|entry| (clustering::UNIT_SQ - dot(centroid, &entry.vector)).max(0))
+        .max()
+        .unwrap_or(0)
 }
 
 /// Split an oversized shard into two, using `clusterer` and a deterministic
@@ -198,6 +220,7 @@ fn split_shard(
                 shard_id: ids.allocate(),
                 size: shard_base_size(&centroid),
                 max_size,
+                radius: 0,
                 centroid,
                 entries: Vec::new(),
             };
@@ -205,6 +228,7 @@ fn split_shard(
                 child.size += entry_bytes(&entry);
                 child.entries.push(entry);
             }
+            child.radius = shard_radius(&child.centroid, &child.entries);
             child
         })
         .collect()
@@ -231,6 +255,7 @@ fn split_in_half(mut entries: Vec<DocEntry>, max_size: usize, ids: &mut ShardIds
                 shard_id: ids.allocate(),
                 size: shard_base_size(&centroid),
                 max_size,
+                radius: 0,
                 centroid,
                 entries: Vec::new(),
             };
@@ -238,6 +263,7 @@ fn split_in_half(mut entries: Vec<DocEntry>, max_size: usize, ids: &mut ShardIds
                 child.size += entry_bytes(&entry);
                 child.entries.push(entry);
             }
+            child.radius = shard_radius(&child.centroid, &child.entries);
             child
         })
         .collect()
@@ -265,8 +291,41 @@ pub struct Shard {
     pub shard_id: u32,
     pub size: usize,
     pub max_size: usize,
+    /// Max cosine distance (`UNIT_SQ - dot`) from the centroid to any member.
+    pub radius: i64,
     pub centroid: Vec<i32>,
     pub entries: Vec<DocEntry>,
+}
+
+/// One shard's probe decision during a search.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ProbeStats {
+    pub shard: usize,
+    pub centroid_score: i64,
+    pub radius: i64,
+    /// Upper bound on any member's score: `centroid_score + radius`.
+    pub upper: i64,
+    pub entries: usize,
+    /// False when the radius bound ruled this shard out.
+    pub scanned: bool,
+}
+
+/// Instrumentation for one search: what was probed, scanned, and pruned.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SearchStats {
+    pub shards_total: usize,
+    pub entries_total: usize,
+    pub probes: Vec<ProbeStats>,
+    pub shards_probed: usize,
+    pub shards_scanned: usize,
+    pub shards_pruned: usize,
+    pub entries_scanned: usize,
+}
+
+impl SearchStats {
+    pub fn shards_probed(&self) -> usize {
+        self.shards_probed
+    }
 }
 
 struct ShardIds {
@@ -302,7 +361,7 @@ impl Default for Index {
 impl Index {
     pub fn new() -> Self {
         Self {
-            version: 4,
+            version: 6,
             model: "nomic-embed-text-v1.5-fp32".to_string(),
             dim: DIM,
             shards: Vec::new(),
@@ -327,6 +386,7 @@ impl Index {
                 size: shard_base_size(&new_centroid),
                 // 50 MB shard cap (governance parameter later).
                 max_size: SHARD_MAX_BYTES,
+                radius: 0,
                 centroid: new_centroid,
                 entries: Vec::new(),
             });
@@ -342,7 +402,10 @@ impl Index {
             }
         }
 
+        let distance =
+            (clustering::UNIT_SQ - dot(&self.shards[target].centroid, &entry.vector)).max(0);
         self.shards[target].size += entry_size;
+        self.shards[target].radius = self.shards[target].radius.max(distance);
         self.shards[target].entries.push(entry);
 
         if self.shards[target].size > self.shards[target].max_size
@@ -433,34 +496,176 @@ impl Index {
         self.len() == 0
     }
 
-    pub fn search(&self, query: &[i32], k: usize) -> Vec<(&DocEntry, i64)> {
-        let mut scored: Vec<_> = self
-            .entries()
-            .map(|entry| (entry, dot(&entry.vector, query)))
+    /// Shard indices ordered by centroid similarity, limited to `probes`.
+    ///
+    /// `probes` is the multi-probe knob: how many cells to consider. `0` probes
+    /// every shard (exact).
+    pub fn probe_shards(&self, query: &[i32], probes: usize) -> Vec<usize> {
+        let mut scored: Vec<(usize, i64)> = self
+            .shards
+            .iter()
+            .enumerate()
+            .map(|(index, shard)| (index, dot(&shard.centroid, query)))
             .collect();
-        scored.sort_by_key(|(_, score)| std::cmp::Reverse(*score));
-        scored.into_iter().take(k).collect()
+        scored.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let probes = if probes == 0 {
+            scored.len()
+        } else {
+            probes.min(scored.len())
+        };
+        scored
+            .into_iter()
+            .take(probes)
+            .map(|(index, _)| index)
+            .collect()
     }
 
-    /// One hit per document (best-scoring chunk), ordered by score.
-    pub fn search_documents(&self, query: &[i32], k: usize) -> Vec<(&DocEntry, i64)> {
+    /// Chunk-level search over the top-`probes` shards, pruning by radius.
+    ///
+    /// `probes == 0` probes every shard (exact). Returns per-shard probe
+    /// decisions for clients that want to display the pruning.
+    pub fn search_probed_with_stats(
+        &self,
+        query: &[i32],
+        k: usize,
+        probes: usize,
+    ) -> (Vec<(&DocEntry, i64)>, SearchStats) {
+        let mut stats = SearchStats {
+            shards_total: self.shards.len(),
+            entries_total: self.len(),
+            ..SearchStats::default()
+        };
+        if k == 0 || self.shards.is_empty() {
+            return (Vec::new(), stats);
+        }
+
+        let mut top: Vec<(&DocEntry, i64)> = Vec::new();
+
+        for index in self.probe_shards(query, probes) {
+            let shard = &self.shards[index];
+            let centroid_score = dot(&shard.centroid, query);
+            // Cosine-distance bound: dot(q, centroid) + radius.
+            let upper = centroid_score.saturating_add(shard.radius);
+            let pruned = top.len() >= k && upper < top[k - 1].1;
+
+            stats.probes.push(ProbeStats {
+                shard: index,
+                centroid_score,
+                radius: shard.radius,
+                upper,
+                entries: shard.entries.len(),
+                scanned: !pruned,
+            });
+            if pruned {
+                stats.shards_pruned += 1;
+                continue;
+            }
+            stats.shards_scanned += 1;
+            stats.entries_scanned += shard.entries.len();
+
+            for entry in &shard.entries {
+                top.push((entry, dot(&entry.vector, query)));
+            }
+            top.sort_by(|a, b| {
+                b.1.cmp(&a.1)
+                    .then(a.0.doc_id.cmp(&b.0.doc_id))
+                    .then(a.0.chunk_index.cmp(&b.0.chunk_index))
+            });
+            top.truncate(k);
+        }
+
+        stats.shards_probed = stats.probes.len();
+        (top, stats)
+    }
+
+    /// Chunk-level search over the top-`probes` shards, pruning by radius.
+    pub fn search_probed(&self, query: &[i32], k: usize, probes: usize) -> Vec<(&DocEntry, i64)> {
+        self.search_probed_with_stats(query, k, probes).0
+    }
+
+    /// One hit per document over the top-`probes` shards, pruning by radius.
+    ///
+    /// `probes == 0` probes every shard (exact). Returns per-shard probe
+    /// decisions for clients that want to display the pruning.
+    pub fn search_documents_with_stats(
+        &self,
+        query: &[i32],
+        k: usize,
+        probes: usize,
+    ) -> (Vec<(&DocEntry, i64)>, SearchStats) {
+        let mut stats = SearchStats {
+            shards_total: self.shards.len(),
+            entries_total: self.len(),
+            ..SearchStats::default()
+        };
+        if k == 0 || self.shards.is_empty() {
+            return (Vec::new(), stats);
+        }
+
         let mut best: std::collections::HashMap<&str, (&DocEntry, i64)> =
             std::collections::HashMap::new();
-        for entry in self.entries() {
-            let score = dot(&entry.vector, query);
-            best.entry(entry.doc_id.as_str())
-                .and_modify(|current| {
-                    if score > current.1 {
-                        *current = (entry, score);
-                    }
-                })
-                .or_insert((entry, score));
+
+        for index in self.probe_shards(query, probes) {
+            let shard = &self.shards[index];
+            let centroid_score = dot(&shard.centroid, query);
+            // Cosine-distance bound: dot(q, centroid) + radius.
+            let upper = centroid_score.saturating_add(shard.radius);
+
+            let threshold = kth_document_score(&best, k).unwrap_or(i64::MIN);
+            let pruned = upper < threshold;
+
+            stats.probes.push(ProbeStats {
+                shard: index,
+                centroid_score,
+                radius: shard.radius,
+                upper,
+                entries: shard.entries.len(),
+                scanned: !pruned,
+            });
+            if pruned {
+                stats.shards_pruned += 1;
+                continue;
+            }
+            stats.shards_scanned += 1;
+            stats.entries_scanned += shard.entries.len();
+
+            for entry in &shard.entries {
+                let score = dot(&entry.vector, query);
+                best.entry(entry.doc_id.as_str())
+                    .and_modify(|current| {
+                        if score > current.1 {
+                            *current = (entry, score);
+                        }
+                    })
+                    .or_insert((entry, score));
+            }
         }
 
         let mut hits: Vec<_> = best.into_values().collect();
-        hits.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.doc_id.cmp(&b.0.doc_id)));
+        hits.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.doc_id.cmp(&b.0.doc_id)));
         hits.truncate(k);
-        hits
+        stats.shards_probed = stats.probes.len();
+        (hits, stats)
+    }
+
+    /// One hit per document over the top-`probes` shards, pruning by radius.
+    pub fn search_documents_probed(
+        &self,
+        query: &[i32],
+        k: usize,
+        probes: usize,
+    ) -> Vec<(&DocEntry, i64)> {
+        self.search_documents_with_stats(query, k, probes).0
+    }
+
+    /// Exact chunk search: probes every shard.
+    pub fn search(&self, query: &[i32], k: usize) -> Vec<(&DocEntry, i64)> {
+        self.search_probed(query, k, 0)
+    }
+
+    /// Exact document search: probes every shard.
+    pub fn search_documents(&self, query: &[i32], k: usize) -> Vec<(&DocEntry, i64)> {
+        self.search_documents_probed(query, k, 0)
     }
 
     pub fn to_bytes(&self) -> std::result::Result<Vec<u8>, bincode::Error> {
@@ -505,6 +710,7 @@ pub fn cluster_entries(
                 shard_id: ids.allocate(),
                 size: shard_base_size(&centroid),
                 max_size: SHARD_MAX_BYTES,
+                radius: 0,
                 centroid,
                 entries: Vec::new(),
             }
@@ -518,6 +724,7 @@ pub fn cluster_entries(
             shard_id: ids.allocate(),
             size: shard_base_size(&centroid),
             max_size: SHARD_MAX_BYTES,
+            radius: 0,
             centroid,
             entries: Vec::new(),
         });
@@ -531,6 +738,10 @@ pub fn cluster_entries(
             shard.size += entry_bytes(&entry);
             shard.entries.push(entry);
         }
+    }
+
+    for shard in &mut shards {
+        shard.radius = shard_radius(&shard.centroid, &shard.entries);
     }
 
     // Split oversized shards until every shard fits (or cannot be split).
@@ -1273,7 +1484,7 @@ mod tests {
         let restored = super::Index::from_bytes(&bytes).expect("deserialize");
         assert_eq!(restored.len(), 2);
         assert_eq!(restored.dim, super::DIM);
-        assert_eq!(restored.version, 4);
+        assert_eq!(restored.version, 6);
     }
 
     #[test]
@@ -1396,6 +1607,91 @@ mod tests {
         assert_eq!(restored.len(), 3);
     }
 
+    #[test]
+    fn search_probed_all_matches_exact_search() {
+        let mut index = super::Index::new();
+        index.add("a", b"a", vec![10, 0, 0]);
+        index.add("b", b"b", vec![0, 10, 0]);
+        index.add("c", b"c", vec![0, 0, 10]);
+        index.cluster(3);
+
+        let query = [10, 0, 0];
+        let exact = index.search(&query, 3);
+        let probed = index.search_probed(&query, 3, index.shards.len());
+        assert_eq!(exact.len(), probed.len());
+        for (a, b) in exact.iter().zip(probed.iter()) {
+            assert_eq!(a.0.title, b.0.title);
+            assert_eq!(a.1, b.1);
+        }
+
+        let exact_docs = index.search_documents(&query, 3);
+        let probed_docs = index.search_documents_probed(&query, 3, index.shards.len());
+        assert_eq!(exact_docs.len(), probed_docs.len());
+        for (a, b) in exact_docs.iter().zip(probed_docs.iter()) {
+            assert_eq!(a.0.title, b.0.title);
+            assert_eq!(a.1, b.1);
+        }
+        assert!(index.shards.iter().all(|shard| shard.radius >= 0));
+    }
+
+    #[test]
+    fn search_stats_report_probing_and_pruning() {
+        let unit = 1_000_000;
+        let mut index = super::Index::new();
+        index.add("a", b"a", vec![unit, 0, 0]);
+        index.add("b", b"b", vec![0, unit, 0]);
+        index.add("c", b"c", vec![0, 0, unit]);
+        index.cluster(3);
+
+        let (hits, chunk_stats) = index.search_probed_with_stats(&[unit, 0, 0], 1, 0);
+        assert_eq!(hits[0].0.title, "a");
+        assert_eq!(chunk_stats.shards_total, 3);
+        assert_eq!(chunk_stats.shards_probed(), 3);
+        assert_eq!(chunk_stats.shards_scanned, 1);
+        assert_eq!(chunk_stats.shards_pruned, 2);
+        assert_eq!(chunk_stats.entries_scanned, 1);
+        assert_eq!(chunk_stats.entries_total, 3);
+        assert!(!chunk_stats.probes[1].scanned);
+
+        let (docs, doc_stats) = index.search_documents_with_stats(&[unit, 0, 0], 1, 0);
+        assert_eq!(docs[0].0.title, "a");
+        assert_eq!(doc_stats.shards_scanned, 1);
+        assert_eq!(doc_stats.shards_pruned, 2);
+
+        let (_, probed_stats) = index.search_probed_with_stats(&[unit, 0, 0], 1, 1);
+        assert_eq!(probed_stats.shards_probed(), 1);
+        assert_eq!(probed_stats.shards_scanned, 1);
+    }
+
+    #[test]
+    fn shard_radius_uses_cosine_distance() {
+        let centroid = vec![1_000_000, 0, 0];
+        let entries = vec![
+            test_entry("1", vec![1_000_000, 0, 0]),
+            test_entry("2", vec![0, 1_000_000, 0]),
+        ];
+
+        assert_eq!(
+            super::shard_radius(&centroid, &entries),
+            super::clustering::UNIT_SQ
+        );
+    }
+
+    #[test]
+    fn probe_shards_limits_and_finds_nearest() {
+        let mut index = super::Index::new();
+        index.add("a", b"a", vec![10, 0, 0]);
+        index.add("b", b"b", vec![0, 10, 0]);
+        index.add("c", b"c", vec![0, 0, 10]);
+        index.cluster(3);
+
+        let candidates = index.probe_shards(&[10, 0, 0], 1);
+        assert_eq!(candidates.len(), 1);
+
+        let hit = index.search_probed(&[10, 0, 0], 1, 1);
+        assert_eq!(hit[0].0.title, "a");
+    }
+
     fn test_entry(id: &str, vector: Vec<i32>) -> super::DocEntry {
         super::DocEntry {
             doc_id: id.to_string(),
@@ -1422,6 +1718,7 @@ mod tests {
             shard_id: 1,
             size: 0,
             max_size: super::SHARD_MAX_BYTES,
+            radius: 0,
             centroid: vec![1_000_000, 0, 0],
             entries,
         };
@@ -1453,6 +1750,7 @@ mod tests {
             shard_id: 1,
             size: 0,
             max_size: super::SHARD_MAX_BYTES,
+            radius: 0,
             centroid: vec![1_000_000, 0, 0],
             entries,
         };

@@ -44,3 +44,7 @@ The browser engine kept running out of memory trying to process the docs whole, 
 ## 2026-12-19
 
 K-means clustering was... fun. The object structure got quite complicated (at least trying to keep track in my head) and I will likely make a diagram to visualize it. I also realized that the Voronoi cells need to be assigned by directional similarity rather than plain Euclidean distance because the query probes by that. It was a minor difference but would have likely caused recall to dip.
+
+## 2026-12-20
+
+I have finished implementing multiprobing and pruning.

@@ -46,12 +46,28 @@
         const docs = JSON.parse(index.searchDocuments([0, 10, 0], 1));
         check("search-documents", docs.length === 1 && docs[0].title === "beta");
 
-        // Clustering is available to the wasm client; probing search is not
-        // implemented here yet.
+        // Clustering is available to the wasm client; probing stats show which
+        // shards were considered and which the radius bound pruned.
         const cells = index.cluster(2);
         check("cluster-cells", cells === 2 && index.cellCount() === 2);
         const clustered = JSON.parse(index.search([10, 0, 0], 1));
         check("cluster-search", clustered[0].title === "alpha");
+
+        const probed = JSON.parse(index.searchDocumentsWithStats([10, 0, 0], 1, 1));
+        check(
+          "probed-stats",
+          probed.stats.shards_probed === 1 &&
+            probed.stats.shards_scanned + probed.stats.shards_pruned === 1 &&
+            probed.stats.probes.length === 1,
+        );
+        const exact = JSON.parse(index.searchDocumentsWithStats([10, 0, 0], 1, 0));
+        check(
+          "exact-stats",
+          exact.stats.shards_probed === exact.stats.shards_total &&
+            exact.stats.entries_total === index.len(),
+        );
+        const probedHits = JSON.parse(index.searchDocumentsProbed([0, 10, 0], 1, 1));
+        check("probed-search", probedHits.length === 1);
 
         // Browser-side persistence: bytes -> IndexedDB -> Index.from_bytes.
         await clearIndex("wasm-test");

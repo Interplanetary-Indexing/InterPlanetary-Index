@@ -27,6 +27,8 @@
     <p>
       <label>Query: <input id="text" value="hello" size="60" /></label>
       <label>k: <input id="k" type="number" value="5" min="1" style="width:4rem" /></label>
+      <label>probes: <input id="probes" type="number" value="0" min="0" style="width:4rem" title="0 = exact (all shards)" /></label>
+      <label><input id="explain" type="checkbox" checked /> show probes</label>
       <button id="run" disabled>Search</button>
     </p>
     <pre id="out"></pre>
@@ -265,14 +267,30 @@
       $("run").addEventListener("click", async () => {
         try {
           const k = Number($("k").value) || 5;
+          const probes = Math.max(0, Number($("probes").value) || 0);
           const vector = await model.embed("query", $("text").value);
-          const hits = JSON.parse(index.searchDocuments(vector, k));
-          out.textContent = hits
-            .map(
-              (h) =>
-                `${String(h.score).padStart(12)}  ${h.title} [${h.chunk_index + 1}/${h.chunk_total}]\n    ${h.snippet}`,
-            )
-            .join("\n");
+          const { hits, stats } = JSON.parse(index.searchDocumentsWithStats(vector, k, probes));
+          const probeLabel =
+            probes === 0 ? `all ${stats.shards_probed}` : `${stats.shards_probed}/${stats.shards_total}`;
+          const summary =
+            `probes ${probeLabel}  |  shards scanned ${stats.shards_scanned}/${stats.shards_total}` +
+            `  |  pruned by radius ${stats.shards_pruned}` +
+            `  |  vectors ${stats.entries_scanned}/${stats.entries_total}`;
+          const trace = $("explain").checked
+            ? "\n" +
+              stats.probes
+                .map(
+                  (p) =>
+                    `  shard ${p.shard}  dot ${p.centroid_score}  radius ${p.radius}  upper ${p.upper}` +
+                    `  ${p.scanned ? "scan " : "prune"}  (${p.entries} entries)`,
+                )
+                .join("\n")
+            : "";
+          const lines = hits.map(
+            (h) =>
+              `${String(h.score).padStart(12)}  ${h.title} [${h.chunk_index + 1}/${h.chunk_total}]\n    ${h.snippet}`,
+          );
+          out.textContent = summary + trace + "\n\n" + lines.join("\n");
         } catch (e) {
           out.textContent = "error: " + e;
         }
