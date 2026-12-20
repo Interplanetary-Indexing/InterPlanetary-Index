@@ -2,13 +2,12 @@
 
 > A search engine for the decentralized web.
 
-## Status: working on Stage A - Local Proof
+## Status: working on Stage B - Real Pipeline
 
 ![CI](https://github.com/Interplanetary-Indexing/InterPlanetary-Index/actions/workflows/ci.yml/badge.svg)
 
-- Goal: deterministic text-track search over a test corpus
-- One machine
-- All core math proven
+- Goal: CAR Shard I/O and diskann vector search
+- Per-platform determinism test suite
 
 ## Background
 
