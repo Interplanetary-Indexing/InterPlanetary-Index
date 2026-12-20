@@ -26,6 +26,15 @@ IPI is an attempt to build a semantic search engine for IPFS that allows the com
 
 A few attempts have been made to search IPFS in the past, none of which were semantic. Most have been abandoned when their centralized operator lost funding, interest, or legal footing. The only survivor is run by a single operator and indexes using keywords. IPI has no centralized operator to lose since the index is maintained by a quorum, and abuse is mitigated with denylist filters during both content submission and client rendering of search results.
 
+## Pipeline
+
+Two paths share one embedding step. Documents are embedded and clustered into
+shards ahead of time (offline); a query is embedded at search time, used to
+score centroids and select the few shards worth searching, then merged into the
+final top-k results.
+
+![IPI pipeline: document path vs query path](imgs/IPI-Pipeline-Document-Path-vs-Query-Path.png)
+
 ## Build
 
 ```bash
