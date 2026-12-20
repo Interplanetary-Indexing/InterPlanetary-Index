@@ -61,7 +61,7 @@ jobs:
       - run: cargo test --workspace
 
   wasm:
-    name: WASM build check
+    name: WASM build + browser test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -76,6 +76,16 @@ jobs:
           tool: wasm-pack
       - name: Build wasm app (wasm-pack)
         run: wasm-pack build crates/ipi-wasm --target web --out-dir "${{ github.workspace }}/web/pkg"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - name: Install node deps
+        run: npm ci
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+      - name: Run wasm browser tests
+        run: npx playwright test
 
   integration:
     name: Scripts + web smoke

@@ -30,5 +30,12 @@ keys/
 /web/docs
 /web/docs.json
 
+# node / Playwright (wasm browser tests)
+/node_modules/
+/test-results/
+/playwright-report/
+/web/test-results/
+/web/playwright-report/
+
 # CLI-built index
 /index.ipi

@@ -2,13 +2,12 @@
 
 > A search engine for the decentralized web.
 
-## Status: working on Stage A - Local Proof
+## Status: working on Stage B - Real Pipeline
 
 ![CI](https://github.com/Interplanetary-Indexing/InterPlanetary-Index/actions/workflows/ci.yml/badge.svg)
 
-- Goal: deterministic text-track search over a test corpus
-- One machine
-- All core math proven
+- Goal: CAR Shard I/O and diskann vector search
+- Per-platform determinism test suite
 
 ## Background
 
@@ -26,6 +25,15 @@ IPI is an attempt to build a semantic search engine for IPFS that allows the com
 
 A few attempts have been made to search IPFS in the past, none of which were semantic. Most have been abandoned when their centralized operator lost funding, interest, or legal footing. The only survivor is run by a single operator and indexes using keywords. IPI has no centralized operator to lose since the index is maintained by a quorum, and abuse is mitigated with denylist filters during both content submission and client rendering of search results.
 
+## Pipeline
+
+Two paths share one embedding step. Documents are embedded and clustered into
+shards ahead of time (offline); a query is embedded at search time, used to
+score centroids and select the few shards worth searching, then merged into the
+final top-k results.
+
+![IPI pipeline: document path vs query path](imgs/IPI-Pipeline-Document-Path-vs-Query-Path.png)
+
 ## Build
 
 ```bash
@@ -41,7 +49,11 @@ For the web app, serve the site root: `python3 -m http.server 8080 --directory w
 
 ```bash
 ./target/debug/ipi-cli build                 # index text files under docs/ -> index.ipi
+./target/debug/ipi-cli build data/sample --k 8 --out data/sample.ipi  # k-means clusters
+./target/debug/ipi-cli inspect --index data/sample.ipi                 # show shards/cells/sizes
 ./target/debug/ipi-cli search "what is IPI"  # query a saved index
+./target/debug/ipi-cli search "free entry to win" --index data/sample.ipi --probes 2  # multi-probe (top-2 shards)
+./target/debug/ipi-cli search "free entry to win" --index data/sample.ipi --probes 2 --explain  # per-shard scan/prune trace
 ./target/debug/ipi-cli "what is IPI"         # shorthand (builds index if missing)
 ./target/debug/ipi-cli eval                  # chunk-level recall@k over the sample corpus (data/sample)
 ./target/debug/ipi-cli eval --k 3            # same, printing recall@1..recall@3
@@ -51,6 +63,17 @@ For the web app, serve the site root: `python3 -m http.server 8080 --directory w
 The CLI indexes **any text-compatible file** under the target directory (detected by
 content, not extension), so formats like `.rs`, `.json`, `.toml`, and extensionless
 text such as `LICENSE` are included; binary files are skipped.
+
+Every search prints a probe summary such as
+`probes 2 of 8 | shards scanned 2/8 | pruned by radius 0 | vectors 64/300`.
+`--explain` (`-x`) adds one row per probed shard showing its centroid score, cosine
+radius, upper bound, and whether it was scanned or pruned. `--probes 0` (the default)
+is exact: every shard is eligible, but the radius bound can still skip shards. The
+web client exposes the same controls (probes input + "show probes" trace).
+
+`build --k N` requests up to `N` k-means cells. If `N` shards cannot hold the
+data under the size cap, `N` is ignored and the builder uses the minimum number
+of shards needed.
 
 To use a different corpus, fetch the small real sample dataset (UCI SMS Spam
 Collection, capped to a few hundred documents):
@@ -70,5 +93,19 @@ the index file. The sample script accepts a custom folder and document cap, e.g.
 ### Determinism
 
 Embeddings and rankings are deterministic **per platform**. Native and wasm use
-different ONNX Runtime versions, so results can differ slightly between them;
-that is expected and acceptable.
+different ONNX Runtime versions/backends, so results can differ slightly between
+them; that is expected and acceptable. Canonical index artifacts are produced and
+signed by the **native client**; the wasm client is for querying and verification.
+See [ADR-0001](adr/0001-per-platform-determinism.md).
+
+### Limitations
+
+- **Per-platform determinism** — native and wasm output is not byte-identical;
+  canonical artifacts come from the native client
+  ([ADR-0001](adr/0001-per-platform-determinism.md)).
+- **i32 quantization** — embeddings are scaled by 1e6 and stored as `i32`.
+- **fp32 model** — `nomic-embed-text-v1.5-fp32.onnx` (~547 MB).
+- **512-token cap** — chunks are truncated to 512 tokens; longer text is lost.
+- **Brute-force search** — linear scan over all stored vectors; fixed-point
+  k-means / multi-probe retrieval is not implemented yet.
+- **Text only** — Stage A covers the text track; the media track is later.

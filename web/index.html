@@ -20,12 +20,15 @@
     <p>
       <label>Docs (any text file): <input id="docs" type="file" multiple /></label>
       <label>or folder: <input id="docsdir" type="file" webkitdirectory /></label>
+      <label>cells (k): <input id="clusters" type="number" value="8" min="1" style="width:4rem" /></label>
       <button id="build" disabled>Build index</button>
       <span id="count"></span>
     </p>
     <p>
       <label>Query: <input id="text" value="hello" size="60" /></label>
       <label>k: <input id="k" type="number" value="5" min="1" style="width:4rem" /></label>
+      <label>probes: <input id="probes" type="number" value="0" min="0" style="width:4rem" title="0 = exact (all shards)" /></label>
+      <label><input id="explain" type="checkbox" checked /> show probes</label>
       <button id="run" disabled>Search</button>
     </p>
     <pre id="out"></pre>
@@ -37,11 +40,13 @@
         <label>Tokenizer (.json): <input id="tokenizer" type="file" /></label><br />
         <button id="runFiles">Load from files &amp; embed</button>
         <button id="clearCache">Clear cached model</button>
+        <button id="clearIndex">Clear saved index</button>
       </p>
     </details>
 
     <script type="module">
       import init, { EmbeddingModel, Index, chunkText } from "./pkg/ipi_wasm.js";
+      import { saveIndex, loadIndex, clearIndex } from "./idb.js";
 
       await init();
 
@@ -51,6 +56,30 @@
 
       const $ = (id) => document.getElementById(id);
       const yieldToUi = () => new Promise((resolve) => setTimeout(resolve, 0));
+      const INDEX_KEY = "current";
+
+      // Persist/restore the built index in IndexedDB (bincode bytes).
+      async function persistIndex() {
+        if (!index || index.len() === 0) return;
+        try {
+          await saveIndex(INDEX_KEY, index.to_bytes());
+        } catch (e) {
+          console.warn("index persistence failed:", e);
+        }
+      }
+
+      async function restoreIndex() {
+        try {
+          const bytes = await loadIndex(INDEX_KEY);
+          if (!bytes || bytes.length === 0) return;
+          index = Index.from_bytes(bytes);
+          $("count").textContent = `${index.len()} entries / ${index.cellCount()} cells (restored)`;
+          $("run").disabled = index.len() === 0;
+          status.textContent = `Ready. Restored ${index.len()} entries from browser storage.`;
+        } catch (e) {
+          console.warn("index restore failed:", e);
+        }
+      }
 
       // Mirror ipi-core's text heuristic: nomic-embed-text embeds text, so skip
       // binaries (images, archives, models) by content rather than extension.
@@ -114,6 +143,7 @@
         status.textContent = "Ready. Click Build index (uses ./docs if nothing is selected).";
         progress.value = 1;
         $("build").disabled = false;
+        await restoreIndex();
       }
 
       async function buildFromManifest() {
@@ -150,9 +180,12 @@
               await yieldToUi();
             }
           }
-          $("count").textContent = `${index.len()} entries`;
+          const clusters = Number($("clusters").value) || 1;
+          const cells = index.cluster(clusters);
+          $("count").textContent = `${index.len()} entries / ${cells} cells`;
           $("run").disabled = index.len() === 0;
-          status.textContent = `Ready. Indexed ${index.len()} bundled docs.`;
+          await persistIndex();
+          status.textContent = `Ready. Indexed ${index.len()} entries into ${cells} cells.`;
           return true;
         } catch (e) {
           status.textContent = "Manifest indexing failed: " + e;
@@ -218,9 +251,12 @@
               await yieldToUi();
             }
           }
-          $("count").textContent = `${index.len()} entries`;
-          out.textContent = `indexed ${index.len()} entries`;
+          const clusters = Number($("clusters").value) || 1;
+          const cells = index.cluster(clusters);
+          $("count").textContent = `${index.len()} entries / ${cells} cells`;
+          out.textContent = `indexed ${index.len()} entries into ${cells} cells`;
           $("run").disabled = index.len() === 0;
+          await persistIndex();
         } catch (e) {
           out.textContent = "error: " + e;
         } finally {
@@ -231,14 +267,30 @@
       $("run").addEventListener("click", async () => {
         try {
           const k = Number($("k").value) || 5;
+          const probes = Math.max(0, Number($("probes").value) || 0);
           const vector = await model.embed("query", $("text").value);
-          const hits = JSON.parse(index.searchDocuments(vector, k));
-          out.textContent = hits
-            .map(
-              (h) =>
-                `${String(h.score).padStart(12)}  ${h.title} [${h.chunk_index + 1}/${h.chunk_total}]\n    ${h.snippet}`,
-            )
-            .join("\n");
+          const { hits, stats } = JSON.parse(index.searchDocumentsWithStats(vector, k, probes));
+          const probeLabel =
+            probes === 0 ? `all ${stats.shards_probed}` : `${stats.shards_probed}/${stats.shards_total}`;
+          const summary =
+            `probes ${probeLabel}  |  shards scanned ${stats.shards_scanned}/${stats.shards_total}` +
+            `  |  pruned by radius ${stats.shards_pruned}` +
+            `  |  vectors ${stats.entries_scanned}/${stats.entries_total}`;
+          const trace = $("explain").checked
+            ? "\n" +
+              stats.probes
+                .map(
+                  (p) =>
+                    `  shard ${p.shard}  dot ${p.centroid_score}  radius ${p.radius}  upper ${p.upper}` +
+                    `  ${p.scanned ? "scan " : "prune"}  (${p.entries} entries)`,
+                )
+                .join("\n")
+            : "";
+          const lines = hits.map(
+            (h) =>
+              `${String(h.score).padStart(12)}  ${h.title} [${h.chunk_index + 1}/${h.chunk_total}]\n    ${h.snippet}`,
+          );
+          out.textContent = summary + trace + "\n\n" + lines.join("\n");
         } catch (e) {
           out.textContent = "error: " + e;
         }
@@ -265,6 +317,15 @@
       $("clearCache").addEventListener("click", async () => {
         if ("caches" in window) await caches.delete(CACHE);
         status.textContent = "Cache cleared. Reload to re-download.";
+      });
+
+      $("clearIndex").addEventListener("click", async () => {
+        await clearIndex(INDEX_KEY);
+        index = new Index();
+        $("count").textContent = "";
+        $("run").disabled = true;
+        out.textContent = "";
+        status.textContent = "Saved index cleared.";
       });
 
       loadDefault();

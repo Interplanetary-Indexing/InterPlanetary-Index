@@ -111,12 +111,83 @@ impl Index {
         serde_json::to_string(&hits).map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
+    /// Document search over the top-`probes` shards (`0` = exact).
+    #[wasm_bindgen(js_name = searchDocumentsProbed)]
+    pub fn search_documents_probed(
+        &self,
+        query: Vec<i32>,
+        k: usize,
+        probes: usize,
+    ) -> Result<String, JsValue> {
+        let hits: Vec<_> = self
+            .inner
+            .search_documents_probed(&query, k, probes)
+            .into_iter()
+            .map(|(entry, score)| {
+                serde_json::json!({
+                    "doc_id": entry.doc_id,
+                    "title": entry.title,
+                    "path": entry.path,
+                    "chunk_index": entry.chunk_index,
+                    "chunk_total": entry.chunk_total,
+                    "start": entry.start,
+                    "end": entry.end,
+                    "snippet": entry.snippet,
+                    "score": score,
+                })
+            })
+            .collect();
+        serde_json::to_string(&hits).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// Document search plus per-shard probe/prune stats.
+    #[wasm_bindgen(js_name = searchDocumentsWithStats)]
+    pub fn search_documents_with_stats(
+        &self,
+        query: Vec<i32>,
+        k: usize,
+        probes: usize,
+    ) -> Result<String, JsValue> {
+        let (hits, stats) = self.inner.search_documents_with_stats(&query, k, probes);
+        let hits: Vec<_> = hits
+            .into_iter()
+            .map(|(entry, score)| {
+                serde_json::json!({
+                    "doc_id": entry.doc_id,
+                    "title": entry.title,
+                    "path": entry.path,
+                    "chunk_index": entry.chunk_index,
+                    "chunk_total": entry.chunk_total,
+                    "start": entry.start,
+                    "end": entry.end,
+                    "snippet": entry.snippet,
+                    "score": score,
+                })
+            })
+            .collect();
+        serde_json::to_string(&serde_json::json!({ "hits": hits, "stats": stats }))
+            .map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
     pub fn len(&self) -> usize {
         self.inner.len()
     }
 
     pub fn is_empty(&self) -> bool {
         self.inner.is_empty()
+    }
+
+    /// Rebuild the index as `k` deterministic k-means cells. Returns the number
+    /// of cells. Query-time probing is left to the caller.
+    #[wasm_bindgen(js_name = cluster)]
+    pub fn cluster(&mut self, k: usize) -> usize {
+        self.inner.cluster(k)
+    }
+
+    /// Number of cells across all shards.
+    #[wasm_bindgen(js_name = cellCount)]
+    pub fn cell_count(&self) -> usize {
+        self.inner.cell_count()
     }
 
     pub fn search(&self, query: Vec<i32>, k: usize) -> Result<String, JsValue> {
