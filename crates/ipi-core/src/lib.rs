@@ -1664,6 +1664,26 @@ mod tests {
     }
 
     #[test]
+    fn clustered_index_bytes_are_reproducible() {
+        let build = || {
+            let mut index = super::Index::new();
+            for (title, vector) in [
+                ("a", vec![1_000_000, 0, 0]),
+                ("b", vec![999_000, 44_000, 0]),
+                ("c", vec![0, 1_000_000, 0]),
+                ("d", vec![0, 999_000, 44_000]),
+                ("e", vec![0, 0, 1_000_000]),
+            ] {
+                index.add(title, title.as_bytes(), vector);
+            }
+            index.cluster(2);
+            index.to_bytes().expect("serialize")
+        };
+
+        assert_eq!(build(), build());
+    }
+
+    #[test]
     fn shard_radius_uses_cosine_distance() {
         let centroid = vec![1_000_000, 0, 0];
         let entries = vec![

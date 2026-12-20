@@ -309,7 +309,7 @@ The build proceeds as vertical slices, each independently demoable, decentralizi
 
 | Stage | Deliverable |
 | --- | --- |
-| **A — Local proof** | Text-track search over a test corpus: embedding, fixed-point k-means, multi-probe retrieval; byte-identical output across platforms demonstrated |
+| **A — Local proof** | Text-track search over a test corpus: embedding, fixed-point k-means, multi-probe retrieval; byte-identical repeated builds per platform demonstrated (native is the canonical producer — see ADR-0001) |
 | **B — Real pipeline** | CAR shard I/O, on-disk vector search at scale, full determinism test suite (property tests, fuzzing, benchmarks) |
 | **C — Single-operator network** | One validator on one host, timer-driven epochs, real submissions, clients verifying the full chain |
 | **D — Anchored** | `IpiAnchor`, `NodeRegistry`, `Governance` deployed on Fuji; epoch publishes on-chain |

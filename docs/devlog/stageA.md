@@ -21,11 +21,16 @@ Done:
   per-platform (not cross-platform) determinism
 - [X] Evaluate retrieval quality on a small labeled corpus (recall@k)
 
-Remaining to match the whitepaper's Stage A deliverable
-("embedding, fixed-point k-means, multi-probe retrieval; byte-identical output"):
+Stage A implementation status:
 
-- [ ] Fixed-point k-means clustering (i64, scale 10⁶)
-- [ ] Multi-probe (Voronoi cell/radius) retrieval
+- [x] Fixed-point k-means clustering (i64, scale 10⁶; deterministic seeding + Lloyd loop)
+- [x] Multi-probe (Voronoi cell/radius) retrieval (CLI `--probes`, wasm
+  `searchDocumentsProbed`, probe/prune stats in both clients)
+- [x] Repeated same-platform builds are byte-identical (regression test +
+  `sha256` check; see ADR-0001)
+- [ ] Cross-platform byte-identical output — intentionally out of scope per
+  ADR-0001: native ORT 1.31 vs wasm `ort-web` api-24 differ slightly, and the
+  native client is the canonical index producer.
 
 ### 2026-12-15
 
