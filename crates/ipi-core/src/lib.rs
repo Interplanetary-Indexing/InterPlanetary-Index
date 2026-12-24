@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub mod car;
 pub mod clustering;
 
 pub fn version_note() -> &'static str {
